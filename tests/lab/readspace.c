@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * readspace.c - lab test tool (spec 002): read the user's space of the
+ * pool on the given members through libsspaces, in full, into a sparse
+ * image file.
+ *
+ * With --via-table, the space is read the way the kernel target reads
+ * it (spec 003): sspaces_table() gives the table text, the shared engine
+ * parses it (ssc_parse) and reads the members named in it.
+ *
+ * With --copy N, copy N of a mirror alone (a per-copy view).
+ *
+ * Usage: readspace [--via-table] [--copy N] OUT DEVICE...
+ * Exit status: 0 read in full, 1 a refusal or error, 2 usage.
+ */
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "sspaces.h"
+#include "sspaces_core.h"
+
+#define CHUNK	(4U << 20)
+
+/* the engine reads the members by the paths of the table */
+struct files {
+	int fd[SSC_MAX_MEMBERS];
+};
+
+static int file_read(void *ctx, u32 member, u64 off, void *buf, size_t len)
+{
+	struct files *f = ctx;
+
+	return pread(f->fd[member], buf, len, (off_t)off) == (ssize_t)len ?
+	       0 : -EIO;
+}
+
+/* parse the table line and set up the engine over its members' files */
+static int via_table(const char *line, struct ssc_space *sp, struct files *f)
+{
+	char *copy = strdup(line), *tok, *save = NULL, **argv;
+	unsigned int argc = 0, i, m;
+	char err[256];
+	int ret;
+
+	argv = calloc(strlen(line) / 2 + 2, sizeof(*argv));
+	if (!copy || !argv)
+		return -1;
+	for (tok = strtok_r(copy, " ", &save); tok;
+	     tok = strtok_r(NULL, " ", &save))
+		argv[argc++] = tok;
+	/* "0 <sectors> sspaces" first */
+	ret = ssc_parse(sp, argc - 3, argv + 3, err, sizeof(err));
+	if (ret) {
+		fprintf(stderr, "readspace: table: %s\n", err);
+		return -1;
+	}
+	/* the member paths follow the 10 layout fields */
+	for (i = 0, m = 3 + 10; i < sp->n_members; i++, m++)
+		f->fd[i] = strcmp(argv[m], "-") ? open(argv[m], O_RDONLY) : -1;
+	free(argv);
+	free(copy);
+	return 0;
+}
+
+static int all_zero(const unsigned char *p, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		if (p[i])
+			return 0;
+	return 1;
+}
+
+int main(int argc, char **argv)
+{
+	struct sspaces_reader *r = NULL;
+	struct sspaces_err err = { 0 };
+	struct sspaces_set *s;
+	unsigned char *buf;
+	unsigned int i, spi = 0, found = 0;
+	unsigned long long off, size;
+	int fd, rc = 1;
+
+	int via = argc > 1 && !strcmp(argv[1], "--via-table");
+	struct ssc_space sp = { 0 };
+	struct ssc_scratch scr;
+	struct files fl;
+	struct ssc_io io = { file_read, &fl };
+
+	int copy = -1;
+
+	if (via) {
+		argv++;
+		argc--;
+	}
+	if (argc > 2 && !strcmp(argv[1], "--copy")) {
+		copy = atoi(argv[2]);
+		argv += 2;
+		argc -= 2;
+	}
+	if (argc < 3) {
+		fprintf(stderr, "Usage: readspace [--via-table] OUT DEVICE...\n");
+		return 2;
+	}
+	s = sspaces_scan((const char *const *)argv + 2,
+			 (unsigned int)(argc - 2), &err);
+	if (!s || s->n_pools != 1 || s->pools[0].error.code) {
+		fprintf(stderr, "readspace: %s\n", !s ? err.msg :
+			s->n_pools != 1 ? "not one pool" :
+			s->pools[0].error.msg);
+		sspaces_free(s);
+		return 1;
+	}
+	for (i = 0; i < s->pools[0].n_spaces; i++)
+		if (s->pools[0].spaces[i].kind == 2) {
+			spi = i;
+			found++;
+		}
+	if (found != 1) {
+		fprintf(stderr, "readspace: %u user spaces\n", found);
+		goto out;
+	}
+	{
+		struct sspaces_open_opts oo = { 0, copy };
+
+		if (sspaces_space_open2(s, 0, spi, &oo, &r, &err))
+			r = NULL;
+	}
+	if (!r) {
+		fprintf(stderr, "readspace: %s\n", err.msg);
+		goto out;
+	}
+	if (via) {
+		char *line;
+
+		if (sspaces_table(r, &line, &err) ||
+		    via_table(line, &sp, &fl) || ssc_scratch_init(&scr, &sp)) {
+			fprintf(stderr, "readspace: no table\n");
+			goto out;
+		}
+		free(line);
+	}
+	buf = malloc(CHUNK);
+	fd = open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (!buf || fd < 0) {
+		perror(argv[1]);
+		free(buf);
+		goto out;
+	}
+	size = sspaces_reader_size(r);
+	for (off = 0; off < size; off += CHUNK) {
+		size_t n = size - off < CHUNK ? size - off : CHUNK;
+
+		if (via) {
+			char e2[256];
+
+			if (ssc_read(&sp, &io, &scr, off, buf, n, e2,
+				     sizeof(e2))) {
+				fprintf(stderr, "readspace: at %llu: %s\n",
+					off, e2);
+				break;
+			}
+		} else if (sspaces_read(r, off, buf, n, &err)) {
+			fprintf(stderr, "readspace: at %llu: %s\n", off,
+				err.msg);
+			break;
+		}
+		if (!all_zero(buf, n) &&
+		    pwrite(fd, buf, n, (off_t)off) != (ssize_t)n) {
+			perror(argv[1]);
+			break;
+		}
+	}
+	if (off >= size && ftruncate(fd, (off_t)size) == 0)
+		rc = 0;
+	close(fd);
+	free(buf);
+out:
+	if (via && sp.ext)
+		ssc_free(&sp);
+	sspaces_space_close(r);
+	sspaces_free(s);
+	return rc;
+}

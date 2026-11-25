@@ -1,0 +1,4 @@
+{
+  "_comment": "Differences from Windows' truth.json that are known and explained; check.py lists them as 'known' instead of failing. Each names its reason; remove an entry when the reason is resolved.",
+  "pool028": {"allocated": "truth.json was taken before the space went offline; the captured database has 9 groups (checked 2026-11-25)"}
+}

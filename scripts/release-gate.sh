@@ -1,0 +1,173 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# release-gate.sh: the 1.0 release gate, in parts:
+#
+#   checks   make quality and test; every lab suite (itest, itest-read,
+#            itest-check, itest-nbd, itest-table); the test kernels built
+#            for this commit (6.18.64 module and KASAN, 7.3.5 module, one at
+#            a time) and itest-kernel on each (KASAN with panic_on_warn)
+#   fuzz     the four libFuzzer harnesses one after the other, UTIME
+#            seconds each, WORKERS workers on the E-cores (UCPUS), at low
+#            priority; any crash, leak, timeout or out-of-memory fails it
+#   all      checks, then fuzz (a part that passed before on this commit
+#            is skipped)
+#   status   which parts passed on which commit
+#
+# The gate passes when both parts passed on the same commit, the HEAD with
+# no uncommitted changes; a change means running them again. Results in
+# /mnt/vm/linux-storage-spaces/gate/<commit>/ (one .md report per part).
+#
+# Options (before the part): --quick (60 s per harness, for a dry run; not
+# valid for a release), --utime SEC (default 3600), --workers N (default
+# 8), --ucpus LIST (default 12-19), --vmcpus LIST (the test VMs, default
+# 0-7). The module is never loaded on the host: the kernel tests run in
+# QEMU under the lab's VM lock (shared).
+# Exit status: 0 the part passed, 1 it failed, 2 usage.
+set -uo pipefail
+opts=("$@")
+repo=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo" || exit 2
+quick=0 utime=3600 workers=8 ucpus=12-19
+while [[ ${1:-} == --* ]]; do
+	case $1 in
+	--quick) quick=1 utime=60 ;;
+	--utime) utime=$2; shift ;;
+	--workers) workers=$2; shift ;;
+	--ucpus) ucpus=$2; shift ;;
+	--vmcpus) export SSPACES_VM_CPUS=$2; shift ;;
+	*) echo "release-gate: unknown option $1"; exit 2 ;;
+	esac
+	shift
+done
+opts=("${opts[@]:0:${#opts[@]}-$#}")
+part=${1:-}
+commit=$(git rev-parse --short=12 HEAD)
+dirty=$(git status --porcelain --untracked-files=no | wc -l)
+findmnt -n /mnt/vm >/dev/null && [[ -e /mnt/vm/.linux-refs-workvol ]] ||
+	{ echo "release-gate: /mnt/vm is not mounted"; exit 2; }
+G=/mnt/vm/linux-storage-spaces/gate/$commit
+K=/mnt/vm/linux-storage-spaces/kernels/build
+KERNELS=("6.18.64 module" "6.18.64 kasan" "7.3.5 module")
+FUZZERS=(fuzz_db fuzz_rec fuzz_overlay fuzz_table)
+mkdir -p "$G"
+
+report='' fail=0
+step() {	# step NAME COMMAND...: runs, logs, one report line
+	local name=$1 log rc
+	shift
+	log=$G/$(echo "$name" | tr ' /' '__').log
+	echo "== $name"
+	"$@" >"$log" 2>&1
+	rc=$?
+	if ((rc)); then
+		echo "- FAIL $name (exit $rc, $log)" >>"$report"
+		echo "   FAIL (exit $rc): $log"
+		fail=1
+	else
+		echo "- ok   $name: $(grep -aE 'passed|[0-9]+ of [0-9]+|runs' "$log" | tail -1)" >>"$report"
+	fi
+	return $rc
+}
+
+begin() {	# begin PART: a fresh report
+	report=$G/$1.md
+	{
+		echo "# Release gate: $1"
+		echo
+		echo "Commit $commit$( ((dirty)) && echo " (with $dirty uncommitted changes: not valid for a release)"), started $(date '+%F %T')"
+		echo "Cores: test VMs on ${SSPACES_VM_CPUS:-0-7}, harnesses on $ucpus ($workers workers)"
+		((quick)) && echo "QUICK run: not valid for a release"
+		echo
+	} >"$report"
+}
+
+finish() {	# finish PART
+	{
+		echo
+		echo "Ended $(date '+%F %T'): $( ((fail)) && echo FAILED || echo PASSED)"
+	} >>"$report"
+	((fail || quick || dirty)) || touch "$G/$1.passed"
+	echo "release-gate: $1 $( ((fail)) && echo FAILED || echo passed) (report $report)"
+	exit $fail
+}
+
+checks() {
+	local k v kb
+	begin checks
+	step "build" make -s all
+	step "quality" make -s quality
+	step "unit tests" make -s test
+	step "itest" make -s itest
+	step "itest-read" make -s itest-read
+	step "itest-check" make -s itest-check
+	step "itest-nbd" make -s itest-nbd
+	step "itest-table" make -s itest-table
+	for k in "${KERNELS[@]}"; do
+		read -r v kb <<<"$k"
+		step "kernel $v-$kb" nice -n 19 tests/kernel/build-kernel.sh "$v" "$kb" ||
+			continue
+		step "itest-kernel $v-$kb" make -s itest-kernel KERNEL_BUILD="$K/$v-$kb"
+	done
+	finish checks
+}
+
+harness() {	# one harness for utime seconds on the E-cores
+	local h=$1 d=$G/fuzz/$1 corp=$repo/build/corpus/$1
+	mkdir -p "$d" "$corp"
+	(cd "$d" && nice -n 19 ionice -c3 taskset -c "$ucpus" \
+		"$repo/build/fuzz/$h" -max_total_time="$utime" \
+		-jobs="$workers" -workers="$workers" -rss_limit_mb=4096 \
+		-print_final_stats=1 "$corp" "$repo/fuzz/corpus/$h" >run.log 2>&1)
+	if compgen -G "$d/crash-*" >/dev/null || compgen -G "$d/leak-*" >/dev/null ||
+		compgen -G "$d/timeout-*" >/dev/null || compgen -G "$d/oom-*" >/dev/null ||
+		grep -qsE '^(==[0-9]+==)?ERROR|^SUMMARY' "$d"/fuzz-*.log; then
+		echo "$h: a finding, see $d"
+		return 1
+	fi
+	echo "$h: $(cat "$d"/fuzz-*.log 2>/dev/null | grep -o 'number_of_executed_units: [0-9]*' | awk '{s += $2} END {print s + 0}') runs, no findings"
+}
+
+fuzz() {
+	local h
+	begin fuzz
+	step "build harnesses" make -s fuzz FUZZ_TIME=1
+	for h in "${FUZZERS[@]}"; do
+		step "$h ($utime s)" harness "$h"
+	done
+	finish fuzz
+}
+
+status() {
+	local p ok=1
+	echo "release gate for commit $commit$( ((dirty)) && echo " (uncommitted changes)")"
+	for p in checks fuzz; do
+		if [[ -f $G/$p.passed ]]; then
+			echo "  $p: passed"
+		elif [[ -f $G/$p.md ]]; then
+			echo "  $p: $(tail -1 "$G/$p.md")"
+			ok=0
+		else
+			echo "  $p: not run"
+			ok=0
+		fi
+	done
+	((ok)) && echo "GATE PASSED" || echo "gate not passed yet"
+	((ok))
+}
+
+case $part in
+checks) checks ;;
+fuzz) fuzz ;;
+status) status ;;
+all)
+	for p in checks fuzz; do
+		if [[ -f $G/$p.passed ]]; then
+			echo "release-gate: $p passed before on this commit"
+			continue
+		fi
+		"$repo/scripts/release-gate.sh" "${opts[@]}" "$p" || exit 1
+	done
+	status ;;
+*) echo "usage: release-gate.sh [options] checks|fuzz|all|status"; exit 2 ;;
+esac

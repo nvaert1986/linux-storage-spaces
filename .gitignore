@@ -1,0 +1,17 @@
+# Disk images and lab data are never committed
+*.vhd
+*.vhdx
+*.img
+*.raw
+*.iso
+build/
+.checkpatch-camelcase.*
+# kbuild output of the kernel target
+dm/*.o
+dm/*.ko
+dm/*.mod
+dm/*.mod.c
+dm/.*.cmd
+dm/modules.order
+dm/Module.symvers
+dm/.tmp_versions/

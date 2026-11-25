@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += dm-sspaces.o
+dm-sspaces-y := dm-sspaces-target.o sspaces_core.o
+# the core's KUnit suites, in kernels with KUnit (the test kernels)
+dm-sspaces-$(CONFIG_KUNIT) += sspaces_core_kunit.o

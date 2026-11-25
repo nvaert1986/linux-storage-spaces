@@ -1,0 +1,82 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH SSPACES-INFO 8 2026-11-25 "linux-storage-spaces" "System Administration"
+.SH NAME
+sspaces-info \- list Storage Spaces pools on disks or disk images
+.SH SYNOPSIS
+.B sspaces-info
+.RB [ \-\-json ]
+.RB [ \-\-all ]
+.RB [ \-\-records ]
+.IR DEVICE ...
+.SH DESCRIPTION
+.B sspaces-info
+reads the pool metadata of Microsoft Storage Spaces member disks and lists
+each pool: its drives, whether each one is present, missing or stale, and
+its virtual disks with their layout (simple, two- or three-way mirror,
+single or dual parity), size, columns, interleave, provisioning and
+health. It opens every
+.I DEVICE
+read-only and never writes.
+.PP
+A
+.I DEVICE
+is a block device or an image file of a whole disk (with a GPT that holds
+a Storage Spaces partition) or of the Storage Spaces partition itself.
+Disks are grouped into pools by the pool identity in their metadata only,
+never by device names; disks of several pools are listed as several pools.
+.PP
+Pools from Windows Server 2016 to 2025 and Windows 10 and 11 are read.
+Metadata that does not match what is known about the format is refused
+with a message, never guessed.
+.SH OPTIONS
+.TP
+.B \-\-json
+Print one JSON object. Where Windows' storage cmdlets
+.RB ( Get-StoragePool ,
+.BR Get-PhysicalDisk ,
+.BR Get-VirtualDisk )
+have a property for a value, the same name is used.
+.TP
+.B \-\-all
+Also list the pool's internal spaces (the parity journal or write-back
+cache and others).
+.TP
+.B \-\-records
+Also count the records of the pool database by type and version.
+.TP
+.B \-h ", " \-\-help
+Show a short help text.
+.SH HEALTH
+.TP
+.B Healthy
+every drive of the space is present.
+.TP
+.B Warning
+a drive is missing or stale, but the space can still be read from its
+other copies or its parity.
+.TP
+.B Unhealthy
+more drives are missing than the layout tolerates.
+.PP
+A member whose copy of the pool database is older than the others was
+away while the pool changed; it is listed as stale and its data is not
+used. A disk whose drive is no longer in the pool (a retired member) is
+listed as such.
+.SH EXIT STATUS
+.TP
+.B 0
+every device was read and every pool understood.
+.TP
+.B 1
+a device is not a pool member, or a pool was refused (each with a
+message).
+.TP
+.B 2
+wrong usage.
+.SH EXAMPLES
+.EX
+sspaces-info /dev/sdb /dev/sdc /dev/sdd
+sspaces-info \-\-json disk1.raw disk2.raw disk3.raw
+.EE
+.SH SEE ALSO
+.BR lsblk (8)

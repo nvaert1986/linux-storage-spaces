@@ -1,0 +1,95 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH SSPACES-SETUP 8 2026-11-25 "linux-storage-spaces" "System Administration"
+.SH NAME
+sspaces-setup \- set up a Storage Spaces virtual disk as a read-only device-mapper device
+.SH SYNOPSIS
+.B sspaces-setup
+.RB [ \-\-name
+.IR NAME ]
+.RB [ \-\-space
+.IR NAME | GUID ]
+.RB [ \-\-copy
+.IR N ]
+.IR DEVICE ...
+.br
+.B sspaces-setup \-\-table
+.RB [ \-\-space
+.IR NAME | GUID ]
+.IR DEVICE ...
+.br
+.B sspaces-setup \-\-remove
+.I NAME
+.SH DESCRIPTION
+.B sspaces-setup
+reads the pool metadata of the given Microsoft Storage Spaces member
+disks, checks it, and sets up one virtual disk as
+.BI /dev/mapper/ NAME
+through the
+.B dm-sspaces
+kernel target, read-only. The metadata is parsed and checked here in
+userspace; the kernel target receives only the resulting table, checks
+every value of it again, and serves reads with the same checks as
+.BR sspaces-export (8):
+mirror copies are compared, parity rows are checked against their parity,
+missing pieces are rebuilt where the layout allows, and a parity space's
+newest writes (its write-back cache or journal) are laid over the
+columns. Data that cannot be read with certainty fails with an I/O error.
+There is no write path: writes to the device fail.
+.PP
+The members must be block devices; attach disk images read-only with
+.BR "losetup \-r" .
+What
+.BR sspaces-export (8)
+would refuse, this refuses too.
+.PP
+The device is created through the device-mapper ioctls on
+.B /dev/mapper/control
+directly; the
+.B dm-sspaces
+module must be loaded. Root is needed.
+.SH OPTIONS
+.TP
+.BI \-\-name " NAME"
+The device's name; default the virtual disk's name.
+.TP
+.BI \-\-space " NAME|GUID"
+The virtual disk to set up, by name or GUID; needed when the members hold
+more than one.
+.TP
+.BI \-\-copy " N"
+Set up copy
+.I N
+of a mirror alone, without comparing (default name
+.IB SPACE \-copy N\fR),
+to read each copy of a range where the copies differ; see
+.BR sspaces-export (8).
+.TP
+.B \-\-table
+Print the device-mapper table instead of creating a device.
+.TP
+.BI \-\-remove " NAME"
+Remove the device
+.IR NAME .
+.TP
+.BR \-h ", " \-\-help
+Show a short help text.
+.SH EXIT STATUS
+.B 0
+on success,
+.B 1
+when the pool or space cannot be set up (with a message; the kernel log
+has the target's reason when the table was refused),
+.B 2
+for wrong usage.
+.SH EXAMPLES
+.EX
+modprobe dm-sspaces
+sspaces-setup /dev/sdb /dev/sdc /dev/sdd
+mount \-o ro /dev/mapper/space1p2 /mnt   # after partprobe or kpartx
+sspaces-setup \-\-remove space1
+.EE
+.SH SEE ALSO
+.BR sspaces-info (8),
+.BR sspaces-export (8),
+.BR sspaces-check (8),
+.BR dmsetup (8)

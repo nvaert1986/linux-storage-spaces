@@ -1,0 +1,86 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH SSPACES-CHECK 8 2026-11-25 "linux-storage-spaces" "System Administration"
+.SH NAME
+sspaces-check \- check a Storage Spaces pool's metadata and redundancy
+.SH SYNOPSIS
+.B sspaces-check
+.RB [ \-\-json ]
+.RB [ \-\-sample
+.IR N ]
+.RB [ \-\-space
+.IR NAME | GUID ]
+.IR DEVICE ...
+.SH DESCRIPTION
+.B sspaces-check
+checks the Microsoft Storage Spaces pools on the given member disks or
+images and reports what it finds. It is read-only: it never repairs and
+never writes to a member.
+.PP
+It checks every copy of the pool database (damaged copies, older copies
+of members that were away), the members (missing, stale, retired), each
+virtual disk's metadata store (extents that Windows marked as not in
+step) and a mirror's dirty region table. Then it reads every row of each
+virtual disk and of the internal spaces needed to read it (a parity
+space's write-back cache or journal, a mirror's dirty region table):
+every present mirror copy is compared, and every parity row is checked
+against its parity (both parities on dual parity spaces). A row that does
+not match is reported with its byte range in the virtual disk.
+.PP
+Where members are missing, the rows that need them are rebuilt from the
+remaining copies or parity and cannot all be checked; this is noted.
+.SH OPTIONS
+.TP
+.B \-\-json
+Print one JSON object per finding (severity, pool, space, member, byte
+range, message).
+.TP
+.BI \-\-sample " N"
+Check one row in
+.I N
+instead of every row; the first and last row of every extent group are
+always checked.
+.TP
+.BI \-\-space " NAME|GUID"
+Check only this virtual disk (and the internal spaces it needs).
+.TP
+.BR \-h ", " \-\-help
+Show a short help text.
+.SH FINDINGS
+.TP
+.B error
+an inconsistency: a damaged database copy, mirror copies that differ, a
+row that does not match its parity, a virtual disk that cannot be read.
+.TP
+.B warning
+a state to act on: a missing or stale member, an older database copy,
+extents not in step, dirty regions.
+.TP
+.B unchecked
+something that could not be checked: a device that cannot be read, or
+metadata outside what is known of the format.
+.TP
+.B info
+notes, such as rows that cannot all be checked while members are missing.
+.SH EXIT STATUS
+The exit status is a sum of these bits, as with
+.BR fsck (8):
+.TP
+.B 0
+consistent: nothing to report.
+.TP
+.B 4
+inconsistencies or a degraded state were found (errors or warnings).
+.TP
+.B 8
+something could not be checked.
+.TP
+.B 16
+wrong usage.
+.SH EXAMPLES
+.EX
+sspaces-check /dev/sdb /dev/sdc /dev/sdd
+sspaces-check \-\-sample 64 \-\-json disk*.raw
+.EE
+.SH SEE ALSO
+.BR sspaces-info (8),
+.BR sspaces-export (8)

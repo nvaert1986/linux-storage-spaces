@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * pool_test.c - the pool model (spec 001 T012, T013) on synthetic pools
+ * (invented values): drives matched to members, spaces, tiers, extent
+ * groups, health, and every refusal of the model's checks.
+ */
+#include <errno.h>
+#include <string.h>
+#include "build.h"
+#include "sspaces.h"
+#include "test.h"
+
+#define PART_SIZE	(64 * 1024)
+#define MAXREC		40
+#define UNIT		(256ULL << 20)
+
+static uint8_t pool_g[16], drv[8][16], sg[8][16];
+
+struct recs {
+	struct body b[MAXREC];
+	uint8_t type[MAXREC];
+	uint8_t ver[MAXREC];
+	int n;
+};
+
+static struct recs R;
+
+static void r_reset(void)
+{
+	R.n = 0;
+	bb_pool16(&R.b[R.n], pool_g, "examplepool");
+	R.type[R.n] = 1;
+	R.ver[R.n++] = 16;
+}
+
+static void r_drive(int i)
+{
+	char name[16];
+
+	snprintf(name, sizeof(name), "disk-%d", i);
+	bb_drive8(&R.b[R.n], 10 + i, drv[i], name);
+	R.type[R.n] = 2;
+	R.ver[R.n++] = 8;
+}
+
+static void r_space(const struct sp17 *s)
+{
+	bb_space17(&R.b[R.n], s);
+	R.type[R.n] = 3;
+	R.ver[R.n++] = 17;
+}
+
+static void r_extent(uint64_t owner, uint64_t vunit, uint64_t col,
+		     uint64_t copy, int drive, uint64_t dunit)
+{
+	bb_extent6(&R.b[R.n], owner, vunit, col, copy, 10 + drive, dunit);
+	R.type[R.n] = 4;
+	R.ver[R.n++] = 6;
+}
+
+static void r_tier(uint64_t id, uint64_t parent)
+{
+	bb_tier5(&R.b[R.n], id, parent);
+	R.type[R.n] = 6;
+	R.ver[R.n++] = 5;
+}
+
+/* member @i of the pool: drive header, store header, every record */
+static void member(struct img *im, int i, uint64_t seq)
+{
+	int k;
+
+	bi_init(im, PART_SIZE, 0);
+	bi_drive_hdr(im, 3, pool_g, drv[i], 1);
+	bi_store_hdr(im, pool_g, seq);
+	for (k = 0; k < R.n; k++)
+		bi_record(im, R.type[k], R.ver[k], &R.b[k]);
+}
+
+/* scan members @mask (bit i: member i) of the pool in R */
+static struct sspaces_set *scan_members(unsigned int mask)
+{
+	struct img im[8];
+	const uint8_t *bufs[8];
+	size_t lens[8];
+	struct sspaces_err err;
+	struct sspaces_set *s;
+	unsigned int i, n = 0;
+
+	for (i = 0; i < 8; i++) {
+		if (!(mask & (1U << i)))
+			continue;
+		member(&im[n], (int)i, 5);
+		bufs[n] = im[n].buf;
+		lens[n] = im[n].size;
+		n++;
+	}
+	s = sspaces_scan_mem(bufs, lens, n, &err);
+	for (i = 0; i < n; i++)
+		bi_free(&im[i]);
+	return s;
+}
+
+static int scan_err(unsigned int mask)
+{
+	struct sspaces_set *s = scan_members(mask);
+	int e = !s ? 1 : s->n_failed ? s->failed[0].err.code :
+		s->n_pools != 1 ? 2 : s->pools[0].error.code;
+
+	if (e && s && s->n_pools == 1)
+		fprintf(stderr, "     (%s)\n", s->pools[0].error.msg);
+	sspaces_free(s);
+	return e;
+}
+
+static struct sp17 sp(uint64_t id, uint8_t kind, uint8_t res,
+		      uint64_t cols, uint64_t size)
+{
+	struct sp17 s = {
+		.id = id, .guid = sg[id % 8], .name = "space1", .kind = kind,
+		.size = size, .col_extent = UNIT, .resiliency = res,
+		.redundancy = res == 3 ? 1 : res == 2 ? 1 : 0,
+		.copies = res == 2 ? 2 : 1, .columns = cols, .il_log2 = 18,
+	};
+	return s;
+}
+
+static const struct sspaces_space *user_space(const struct sspaces_set *s)
+{
+	unsigned int i;
+
+	if (!s || s->n_pools != 1 || s->pools[0].error.code)
+		return NULL;
+	for (i = 0; i < s->pools[0].n_spaces; i++)
+		if (s->pools[0].spaces[i].kind == 2)
+			return &s->pools[0].spaces[i];
+	return NULL;
+}
+
+/* simple, 2 columns, 512 MiB: one group of two 256 MiB extents */
+static void pool_simple(void)
+{
+	struct sp17 s = sp(100, 2, 1, 2, 2 * UNIT);
+
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&s);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 0, 1, 0, 1, 1);
+}
+
+static void test_simple(void)
+{
+	const struct sspaces_space *v;
+	struct sspaces_set *s;
+
+	pool_simple();
+	s = scan_members(3);
+	v = user_space(s);
+	CHECK(v);
+	if (v) {
+		const struct sspaces_pool *p = &s->pools[0];
+
+		CHECK(!strcmp(p->name, "examplepool") && p->version == 29);
+		CHECK(p->logical_sector == 512 && p->physical_sector == 4096);
+		CHECK(p->n_drives == 2 && p->n_spaces == 1);
+		CHECK(!strcmp(p->drives[0].name, "disk-0"));
+		CHECK(!strcmp(p->drives[1].model, "EXAMPLE DISK"));
+		CHECK(p->drives[0].member >= 0 && p->drives[1].member >= 0);
+		CHECK(p->drives[0].allocated == UNIT);
+		CHECK(v->health == SSPACES_HEALTHY);
+		CHECK(v->group_units == 2 && v->n_groups == 1);
+		CHECK(v->allocated == 2 * UNIT && !v->thin);
+		CHECK(v->interleave == 256 * 1024 && v->columns == 2);
+		CHECK(v->n_extents == 2 && v->extents[1].column == 1);
+		CHECK(!strcmp(v->name, "space1") && v->parent == -1);
+	}
+	sspaces_free(s);
+
+	/* a column's drive is missing: a simple space cannot be read */
+	s = scan_members(1);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_FAILED);
+	CHECK(v && s->pools[0].drives[1].member == -1);
+	sspaces_free(s);
+}
+
+static void test_mirror_parity(void)
+{
+	const struct sspaces_space *v;
+	struct sspaces_set *s;
+	struct sp17 m = sp(100, 2, 2, 1, UNIT);
+	struct sp17 q = sp(100, 2, 3, 3, 2 * UNIT);
+	struct sp17 d = sp(100, 2, 3, 4, 2 * UNIT);
+
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&m);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 0, 0, 1, 1, 1);
+	s = scan_members(3);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_HEALTHY && v->copies == 2);
+	sspaces_free(s);
+	s = scan_members(2);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_DEGRADED);
+	sspaces_free(s);
+
+	/* single parity, 3 columns: one missing is degraded, two failed */
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_drive(2);
+	r_space(&q);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 0, 1, 0, 1, 1);
+	r_extent(100, 0, 2, 0, 2, 1);
+	s = scan_members(7);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_HEALTHY && v->group_units == 2);
+	sspaces_free(s);
+	s = scan_members(5);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_DEGRADED);
+	sspaces_free(s);
+	s = scan_members(4);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_FAILED);
+	sspaces_free(s);
+
+	/* dual parity, 4 columns: two missing is still degraded */
+	d.redundancy = 2;
+	d.size = 2 * UNIT;
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_drive(2);
+	r_drive(3);
+	r_space(&d);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 0, 1, 0, 1, 1);
+	r_extent(100, 0, 2, 0, 2, 1);
+	r_extent(100, 0, 3, 0, 3, 1);
+	s = scan_members(0x9);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_DEGRADED && v->redundancy == 2);
+	sspaces_free(s);
+	s = scan_members(0x8);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_FAILED);
+	sspaces_free(s);
+}
+
+static void test_tier_thin(void)
+{
+	const struct sspaces_space *v;
+	struct sspaces_set *s;
+	struct sp17 u = sp(100, 2, 1, 1, 4 * UNIT);
+	struct sp17 c = sp(101, 11, 2, 1, UNIT);
+
+	/* a cache space owned through a tier (F-DB-008) */
+	c.name = "";
+	c.parent = 100;
+	u.thin = 1;
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&u);
+	r_space(&c);
+	r_tier(200, 101);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 2, 0, 0, 1, 1);	/* thin: groups 0 and 2 only */
+	r_extent(200, 0, 0, 0, 0, 2);
+	r_extent(200, 0, 0, 1, 1, 2);
+	s = scan_members(3);
+	v = user_space(s);
+	CHECK(v);
+	if (v) {
+		const struct sspaces_space *k = &s->pools[0].spaces[1];
+
+		CHECK(v->thin && v->n_groups == 2 && v->allocated == 2 * UNIT);
+		CHECK(k->kind == 11 && k->n_extents == 2 && k->parent == 0);
+		CHECK(k->health == SSPACES_HEALTHY);
+	}
+	sspaces_free(s);
+
+	/* the same as a fixed space: groups missing */
+	u.thin = 0;
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&u);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 2, 0, 0, 1, 1);
+	CHECK(scan_err(3) == -EINVAL);
+}
+
+/* give an extent body (record ID 0: one length byte 0) the ID @id */
+static void ext_id(struct body *b, uint8_t id)
+{
+	memmove(b->b + 2, b->b + 1, b->n - 1);
+	b->b[0] = 1;
+	b->b[1] = id;
+	b->n += 1;
+}
+
+/* one change to the simple pool must refuse it with @code */
+#define REFUSE(code, change) do { \
+	pool_simple(); \
+	change; \
+	CHECK(scan_err(3) == (code)); \
+} while (0)
+
+static void test_refusals(void)
+{
+	struct sp17 s;
+
+	REFUSE(0, (void)0);
+	REFUSE(-EINVAL, r_extent(100, 0, 0, 1, 0, 1));	/* overlap */
+	REFUSE(-EINVAL, r_extent(555, 0, 0, 1, 1, 5));	/* owner */
+	REFUSE(-EINVAL, (R.n -= 1, r_extent(100, 0, 2, 0, 1, 1)));
+	REFUSE(-EINVAL, (R.n -= 1, r_extent(100, 0, 1, 0, 1, 29)));
+	REFUSE(0, (R.n -= 1, r_extent(100, 0, 1, 0, 1, 28)));
+	REFUSE(-EINVAL, (R.n -= 1, r_extent(100, 1, 1, 0, 1, 1)));
+	REFUSE(-EINVAL, (R.n -= 1, r_extent(100, 2, 1, 0, 1, 1)));
+	REFUSE(-EINVAL, R.n -= 1);			/* column missing */
+	REFUSE(-EINVAL, (bb_extent6(&R.b[R.n - 1], 100, 0, 1, 0, 77, 1)));
+	REFUSE(-EINVAL, ext_id(&R.b[R.n - 1], 1));	/* extent with an ID */
+	REFUSE(-EINVAL, r_drive(1));			/* drive twice */
+	REFUSE(-EINVAL, (bb_pool16(&R.b[R.n], pool_g, "b"),
+			 R.type[R.n] = 1, R.ver[R.n++] = 16));
+	REFUSE(-EINVAL, bb_pool16(&R.b[0], drv[0], "other pool"));
+	REFUSE(-EINVAL, r_tier(300, 999));		/* tier of nothing */
+
+	s = sp(100, 7, 1, 2, 2 * UNIT);			/* unknown kind */
+	REFUSE(-EOPNOTSUPP, bb_space17(&R.b[3], &s));
+	s = sp(100, 2, 1, 2, 2 * UNIT);
+	s.groups = 2;					/* parity groups */
+	REFUSE(-EOPNOTSUPP, bb_space17(&R.b[3], &s));
+	s = sp(100, 2, 1, 2, 2 * UNIT);
+	s.il_log2 = 8;					/* interleave 256 */
+	REFUSE(-EOPNOTSUPP, bb_space17(&R.b[3], &s));
+	s = sp(100, 2, 1, 2, 2 * UNIT);
+	s.col_extent = UNIT / 2;			/* not whole units */
+	REFUSE(-EOPNOTSUPP, bb_space17(&R.b[3], &s));
+	s = sp(100, 2, 1, 2, 2 * UNIT);
+	s.redundancy = 1;				/* simple, redundant */
+	REFUSE(-EOPNOTSUPP, bb_space17(&R.b[3], &s));
+	s = sp(100, 2, 1, 0, 2 * UNIT);			/* no columns */
+	REFUSE(-EOPNOTSUPP, bb_space17(&R.b[3], &s));
+	s = sp(100, 2, 1, 2, 2 * UNIT);
+	s.parent = 999;					/* unknown parent */
+	REFUSE(-EINVAL, bb_space17(&R.b[3], &s));
+	s = sp(100, 2, 2, 1, 2 * UNIT);
+	s.copies = 4;					/* 4-way user mirror */
+	s.redundancy = 3;
+	REFUSE(-EOPNOTSUPP, bb_space17(&R.b[3], &s));
+
+	/* an internal kind 1 space is a mirror on every member */
+	s = sp(101, 1, 2, 1, UNIT);
+	s.copies = 4;
+	s.redundancy = 3;
+	REFUSE(0, (r_space(&s), r_extent(101, 0, 0, 0, 0, 0),
+		   r_extent(101, 0, 0, 1, 1, 0)));
+}
+
+static void test_members(void)
+{
+	struct img im[3];
+	const uint8_t *bufs[3];
+	size_t lens[3];
+	struct sspaces_err err;
+	struct sspaces_set *s;
+	struct sp17 m = sp(100, 2, 2, 1, UNIT);
+	int i;
+
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&m);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 0, 0, 1, 1, 1);
+	member(&im[0], 0, 6);
+	member(&im[1], 1, 2);	/* away while the pool changed: stale */
+	member(&im[2], 5, 1);	/* a retired member: not in the database */
+	for (i = 0; i < 3; i++) {
+		bufs[i] = im[i].buf;
+		lens[i] = im[i].size;
+	}
+	s = sspaces_scan_mem(bufs, lens, 3, &err);
+	CHECK(s && s->n_pools == 1 && !s->pools[0].error.code);
+	if (s && s->n_pools == 1 && !s->pools[0].error.code) {
+		const struct sspaces_pool *p = &s->pools[0];
+
+		CHECK(p->members[1].db_old && p->members[1].drive == 1);
+		CHECK(p->members[2].drive == -1);
+		CHECK(p->spaces[0].health == SSPACES_DEGRADED);
+	}
+	sspaces_free(s);
+	for (i = 0; i < 3; i++)
+		bi_free(&im[i]);
+}
+
+int main(void)
+{
+	int i;
+
+	guid_fill(pool_g, 1);
+	for (i = 0; i < 8; i++) {
+		guid_fill(drv[i], (uint8_t)(10 + i));
+		guid_fill(sg[i], (uint8_t)(40 + i));
+	}
+	RUN(test_simple);
+	RUN(test_mirror_parity);
+	RUN(test_tier_thin);
+	RUN(test_refusals);
+	RUN(test_members);
+	TEST_DONE("pool_test");
+}

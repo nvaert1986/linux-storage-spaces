@@ -1,0 +1,113 @@
+.\" SPDX-License-Identifier: GPL-2.0-only
+.TH SSPACES-EXPORT 8 2026-11-25 "linux-storage-spaces" "System Administration"
+.SH NAME
+sspaces-export \- export a Storage Spaces virtual disk read-only over nbd
+.SH SYNOPSIS
+.B sspaces-export
+.RB ( \-\-socket
+.I PATH
+|
+.B \-\-port
+.I N
+.RB [ \-\-bind
+.IR ADDR ])
+.RB [ \-\-space
+.IR NAME | GUID ]
+.RB [ \-\-copy
+.IR N ]
+.RB [ \-\-once ]
+.IR DEVICE ...
+.SH DESCRIPTION
+.B sspaces-export
+assembles a virtual disk of a Microsoft Storage Spaces pool from its
+member disks or their images and serves it read-only with the Network
+Block Device protocol, so that any Linux reader can use it: the kernel's
+.B nbd
+driver through
+.BR nbd-client (8),
+.BR qemu-img (1),
+or a file system tool that reads nbd. Every member is opened read-only;
+nothing is ever written to them, and a client's write requests are
+refused.
+.PP
+Simple, two- and three-way mirror, single and dual parity spaces are
+read, also thin ones, from pools made by Windows Server 2016 to 2025 and
+Windows 10 and 11. A parity space's newest writes are taken from its
+write-back cache or journal. A degraded space is read from its remaining
+copies or rebuilt from its parity; extents that Windows marked as not in
+step (a member that was away) are never read.
+.PP
+Every read checks the redundancy it has: mirror copies must agree and a
+parity row must match its parity. When they do not, the read fails with
+an I/O error rather than return data that cannot be trusted. A pool or
+space outside what is known of the format is refused when the export
+starts, with a message.
+.SH OPTIONS
+.TP
+.BI \-\-socket " PATH"
+Listen on a Unix socket (the default way: nothing is exposed to the
+network). The path must be shorter than 108 bytes.
+.TP
+.BI \-\-port " N"
+Listen on TCP port
+.I N
+instead.
+.TP
+.BI \-\-bind " ADDR"
+The TCP address to listen on; default 127.0.0.1.
+.TP
+.BI \-\-space " NAME|GUID"
+The virtual disk to export, by its name or its GUID as
+.BR sspaces-info (8)
+shows it. Needed when the members hold more than one.
+.TP
+.BI \-\-copy " N"
+Serve copy
+.I N
+of a mirror alone, without comparing it with the other copies. Where the
+copies of a mirror differ, a normal read fails with an I/O error;
+.BR sspaces-check (8)
+names those ranges, and each copy can then be served on its own so that
+the file system's own checks (for example ReFS checksums) show which copy
+is right. Nothing picks a copy automatically. Mirror spaces only.
+.TP
+.B \-\-once
+Exit after the first client has disconnected.
+.TP
+.BR \-h ", " \-\-help
+Show a short help text.
+.PP
+One client is served at a time. The export's name is the virtual disk's
+name; an empty name is accepted too.
+.SH EXIT STATUS
+.TP
+.B 0
+served until stopped, or until the client left with
+.BR \-\-once .
+.TP
+.B 1
+the pool or space could not be read or the socket not opened.
+.TP
+.B 2
+wrong usage.
+.SH EXAMPLES
+Copy a virtual disk to an image file:
+.PP
+.EX
+sspaces-export \-\-socket /run/user/1000/space.sock \-\-once disk*.raw &
+qemu-img convert \-f raw \-O raw \e
+    'nbd+unix:///?socket=/run/user/1000/space.sock' space.img
+.EE
+.PP
+Attach it as a block device (as root) and mount the file system on it
+read-only:
+.PP
+.EX
+sspaces-export \-\-socket /run/space.sock /dev/sdb /dev/sdc /dev/sdd &
+nbd-client \-unix /run/space.sock /dev/nbd0 \-readonly
+mount \-o ro /dev/nbd0p2 /mnt
+.EE
+.SH SEE ALSO
+.BR sspaces-info (8),
+.BR nbd-client (8),
+.BR qemu-img (1)
