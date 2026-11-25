@@ -50,4 +50,4 @@ QEMU beside QEMU, never beside VirtualBox).
 | `make itest-nbd` | 5 of 5 |
 | `make itest-table` | 36 of 36 |
 | `make itest-kernel` | 40 of 40 on 6.18.64, 6.18.64 KASAN and 7.3.5 |
-| fuzzing | all four harnesses clean (3 minutes x 4 workers each) |
+| fuzzing | all four harnesses clean, 25 minutes x 8 workers each: `fuzz_db` 86 million runs, `fuzz_rec` 1.26 billion, `fuzz_overlay` 101 million, `fuzz_table` 3.6 million (it reads through the engine, so each run is slow); no crash, leak, timeout or out-of-memory |
