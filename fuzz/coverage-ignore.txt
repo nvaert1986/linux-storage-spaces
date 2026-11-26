@@ -1,0 +1,7 @@
+# Functions the fuzzers build without coverage instrumentation (clang's
+# -fsanitize-coverage-ignorelist): pure byte loops over whole parity rows
+# (GF(16) multiply and XOR). Their coverage says nothing (one loop), but
+# the comparison tracing inside them took 85 % of fuzz_table's time
+# (perf, 2026-11-25). AddressSanitizer still checks every access there.
+fun:ssc_gf_mul_piece
+fun:xor_into

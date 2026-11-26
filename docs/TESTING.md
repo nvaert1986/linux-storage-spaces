@@ -51,3 +51,28 @@ QEMU beside QEMU, never beside VirtualBox).
 | `make itest-table` | 36 of 36 |
 | `make itest-kernel` | 40 of 40 on 6.18.64, 6.18.64 KASAN and 7.3.5 |
 | fuzzing | all four harnesses clean, 25 minutes x 8 workers each: `fuzz_db` 86 million runs, `fuzz_rec` 1.26 billion, `fuzz_overlay` 101 million, `fuzz_table` 3.6 million (it reads through the engine, so each run is slow); no crash, leak, timeout or out-of-memory |
+
+## The 1.0.0 release gate (2026-11-25)
+
+`scripts/release-gate.sh` on commit ed543f5, both parts passed, without
+exceptions (later commits change packaging and documentation only):
+
+- **checks:** the build and its 35,529 unit checks; `make quality`
+  (checkpatch `--strict`); itest 36 of 36 equal to Windows' view;
+  itest-read 36 of 36 byte-identical; itest-check 39 of 39; itest-nbd 5 of
+  5; itest-table 36 of 36; the test kernels built for the commit and
+  itest-kernel 40 of 40 on each of 6.18.64 (module), 6.18.64 under KASAN
+  (`panic_on_warn`) and 7.3.5 (module): every lab case through
+  `/dev/mapper`, writes refused, a member disappearing while mapped, the
+  KUnit suite, no kernel report.
+- **fuzz:** each harness one hour with 8 workers: `fuzz_db` 292 million
+  runs, `fuzz_rec` 3.74 billion, `fuzz_overlay` 265 million, `fuzz_table`
+  17.6 million (its parity rows are megabytes; the GF(16) and XOR byte
+  loops are built without coverage instrumentation,
+  `fuzz/coverage-ignore.txt`, and stay checked by AddressSanitizer); no
+  crash, leak, timeout or out-of-memory.
+- **Packages:** the Arch packages (tools and DKMS) built from the release
+  tree, `check()` (the unit tests) passed, installed, and the DKMS module
+  built for linux-lts 6.18.65 and linux 7.3.6; the Gentoo ebuilds built
+  and installed as a normal user.
+

@@ -176,6 +176,7 @@ int main(int argc, char **argv)
 		{ "remove", required_argument, NULL, 'r' },
 		{ "copy", required_argument, NULL, 'c' },
 		{ "help", no_argument, NULL, 'h' },
+		{ "version", no_argument, NULL, 'V' },
 		{ NULL, 0, NULL, 0 },
 	};
 	const char *name = NULL, *want = NULL;
@@ -209,6 +210,10 @@ int main(int argc, char **argv)
 			break;
 		case 'h':
 			print_usage(stdout);
+			return 0;
+		case 'V':
+			printf("%s (linux-storage-spaces) %s\n", "sspaces-setup",
+			       SSPACES_VERSION);
 			return 0;
 		default:
 			print_usage(stderr);

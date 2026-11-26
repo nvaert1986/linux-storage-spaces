@@ -13,17 +13,35 @@
 
 #define SEP	" \t\r\n"	/* table fields are separated by white space */
 
+/*
+ * The members' bytes: ((offset * 31) >> 3) & 0xff, which repeats every
+ * 2048 bytes (31 * 2048 / 8 = 31 * 256), so a read is copied from twice
+ * that pattern instead of computed byte by byte (rows of parity spaces
+ * are megabytes: the byte loop was most of the harness's time)
+ */
+#define PERIOD	2048
+static u8 pattern[2 * PERIOD];
+
 static int fake_read(void *ctx, u32 member, u64 off, void *buf, size_t len)
 {
 	u8 *p = buf;
-	size_t i;
+	size_t n;
 
 	(void)ctx;
 	(void)member;
 	if (len > (64U << 20))
 		abort();	/* the engine reads at most a row at a time */
-	for (i = 0; i < len; i++)
-		p[i] = (u8)((off + i) * 31 >> 3);
+	if (!pattern[1]) {
+		for (n = 0; n < sizeof(pattern); n++)
+			pattern[n] = (u8)(n * 31 >> 3);
+	}
+	while (len) {
+		n = len < PERIOD ? len : PERIOD;
+		memcpy(p, pattern + off % PERIOD, n);
+		p += n;
+		off += n;
+		len -= n;
+	}
 	return 0;
 }
 

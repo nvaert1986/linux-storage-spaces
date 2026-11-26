@@ -1,0 +1,64 @@
+# Maintainer: nvaert1986 <25772781+nvaert1986@users.noreply.github.com>
+# SPDX-License-Identifier: GPL-2.0-only
+
+pkgbase=linux-storage-spaces
+pkgname=(linux-storage-spaces-tools linux-storage-spaces-dkms)
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Read Microsoft Storage Spaces pools on Linux, read-only'
+arch=('x86_64')
+url='https://github.com/nvaert1986/linux-storage-spaces'
+license=('GPL-2.0-only')
+makedepends=('gcc' 'make' 'dkms')
+options=('!debug')
+source=("$pkgbase-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz"
+	'dkms.conf')
+# The release archive cannot hold its own checksum: the PKGBUILD attached to
+# each GitHub release carries the real sha256 of that release's archive.
+sha256sums=('SKIP'
+            'SKIP')
+
+build() {
+	cd "$pkgbase-$pkgver"
+	# the Makefile links with $(CC) $(CFLAGS), so the linker flags ride
+	# along in CFLAGS (full RELRO); through the environment, not the make
+	# command line, which would replace the Makefile's own include flags
+	CFLAGS="$CFLAGS $LDFLAGS" make tools
+}
+
+check() {
+	cd "$pkgbase-$pkgver"
+	CFLAGS="$CFLAGS $LDFLAGS" make test
+}
+
+package_linux-storage-spaces-tools() {
+	pkgdesc='Storage Spaces tools: sspaces-info, sspaces-export (nbd), sspaces-check, sspaces-setup'
+	# DT_NEEDED of all four: libc only; no dlopen
+	depends=('glibc')
+	optdepends=('linux-storage-spaces-dkms: the dm-sspaces target for sspaces-setup'
+		'nbd: nbd-client for the devices sspaces-export serves')
+
+	cd "$pkgbase-$pkgver"
+	CFLAGS="$CFLAGS $LDFLAGS" make install PREFIX=/usr DESTDIR="$pkgdir"
+	install -Dm 0644 COPYING "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+}
+
+package_linux-storage-spaces-dkms() {
+	pkgdesc='Read-only device-mapper target for Storage Spaces virtual disks (DKMS, kernel 6.18 or newer)'
+	arch=('any')
+	depends=('dkms')
+	optdepends=('linux-storage-spaces-tools: sspaces-setup maps a virtual disk through the target'
+		'linux-headers: build the module for the linux kernel'
+		'linux-lts-headers: build the module for the linux-lts kernel')
+
+	cd "$pkgbase-$pkgver"
+	local dest="$pkgdir/usr/src/linux-storage-spaces-$pkgver"
+	install -d "$dest"
+	# the KUnit suite is only for the test kernels: left out
+	install -m 0644 dm/Kbuild dm/dm-sspaces-target.c dm/sspaces_core.c \
+		dm/sspaces_core.h dm/sspaces_env.h "$dest/"
+	sed -i '/sspaces_core_kunit/d; /^ifeq (\$(CONFIG_KUNIT),y)/d; /^endif/d' \
+		"$dest/Kbuild"
+	install -m 0644 "$srcdir/dkms.conf" "$dest/dkms.conf"
+	install -Dm 0644 COPYING "$pkgdir/usr/share/licenses/$pkgname/COPYING"
+}

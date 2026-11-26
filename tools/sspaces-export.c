@@ -463,6 +463,7 @@ int main(int argc, char **argv)
 		{ "once", no_argument, NULL, 'o' },
 		{ "copy", required_argument, NULL, 'c' },
 		{ "help", no_argument, NULL, 'h' },
+		{ "version", no_argument, NULL, 'V' },
 		{ NULL, 0, NULL, 0 },
 	};
 	const char *sock = NULL, *bind_addr = "127.0.0.1", *want = NULL;
@@ -498,6 +499,10 @@ int main(int argc, char **argv)
 			break;
 		case 'h':
 			print_usage(stdout);
+			return 0;
+		case 'V':
+			printf("%s (linux-storage-spaces) %s\n", "sspaces-export",
+			       SSPACES_VERSION);
 			return 0;
 		default:
 			print_usage(stderr);

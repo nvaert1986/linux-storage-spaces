@@ -53,6 +53,17 @@ FUZZERS=(fuzz_db fuzz_rec fuzz_overlay fuzz_table)
 mkdir -p "$G"
 
 report='' fail=0
+summary() {	# summary LOG: ": " and the result line of a step, if any
+	local n line
+	n=$(grep -aoE '[0-9]+ checks, 0 failed' "$1" | awk '{s += $1} END {print s + 0}')
+	if ((n)); then
+		echo ": $n unit checks, 0 failed"
+		return
+	fi
+	line=$(grep -aE 'passed|equal, |runs|[0-9]+ of [0-9]+' "$1" | tail -1)
+	[[ -n $line ]] && echo ": $line"
+}
+
 step() {	# step NAME COMMAND...: runs, logs, one report line
 	local name=$1 log rc
 	shift
@@ -65,7 +76,7 @@ step() {	# step NAME COMMAND...: runs, logs, one report line
 		echo "   FAIL (exit $rc): $log"
 		fail=1
 	else
-		echo "- ok   $name: $(grep -aE 'passed|[0-9]+ of [0-9]+|runs' "$log" | tail -1)" >>"$report"
+		echo "- ok   $name$(summary "$log")" >>"$report"
 	fi
 	return $rc
 }

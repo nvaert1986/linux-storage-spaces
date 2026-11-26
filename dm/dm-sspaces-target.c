@@ -302,3 +302,4 @@ module_exit(dm_sspaces_exit);
 
 MODULE_DESCRIPTION(DM_NAME " read-only target for Storage Spaces virtual disks");
 MODULE_LICENSE("GPL");
+MODULE_VERSION("1.0.0");

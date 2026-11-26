@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH SSPACES-EXPORT 8 2026-11-25 "linux-storage-spaces" "System Administration"
+.TH SSPACES-EXPORT 8 2026-11-26 "linux-storage-spaces 1.0.0" "System Administration"
 .SH NAME
 sspaces-export \- export a Storage Spaces virtual disk read-only over nbd
 .SH SYNOPSIS
@@ -76,6 +76,9 @@ Exit after the first client has disconnected.
 .TP
 .BR \-h ", " \-\-help
 Show a short help text.
+.TP
+.B \-\-version
+Show the version of linux-storage-spaces.
 .PP
 One client is served at a time. The export's name is the virtual disk's
 name; an empty name is accepted too.

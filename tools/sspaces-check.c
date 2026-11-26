@@ -95,6 +95,7 @@ int main(int argc, char **argv)
 		{ "sample", required_argument, NULL, 'n' },
 		{ "space", required_argument, NULL, 's' },
 		{ "help", no_argument, NULL, 'h' },
+		{ "version", no_argument, NULL, 'V' },
 		{ NULL, 0, NULL, 0 },
 	};
 	struct sspaces_check_opts co = { 1, NULL };
@@ -120,6 +121,10 @@ int main(int argc, char **argv)
 			break;
 		case 'h':
 			print_usage(stdout);
+			return 0;
+		case 'V':
+			printf("%s (linux-storage-spaces) %s\n", "sspaces-check",
+			       SSPACES_VERSION);
 			return 0;
 		default:
 			print_usage(stderr);

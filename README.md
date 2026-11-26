@@ -21,8 +21,7 @@ anything else. It comes as:
 The tools and the kernel target share one read engine, so they see a pool
 the same way.
 
-**Status:** release 1.0 in development. All four parts work and are
-tested on pools made by Windows; the release itself is still to come.
+**Status:** release 1.0.0 ([RELEASE-NOTES.md](RELEASE-NOTES.md)).
 
 ## Safe by design
 
@@ -95,6 +94,7 @@ linux-storage-spaces was written with the assistance of Claude AI (Anthropic).
 | Document | For |
 |---|---|
 | [man/](man/) | The tools and their options |
+| [RELEASE-NOTES.md](RELEASE-NOTES.md) | What is in this release, known limits |
 | [docs/TESTING.md](docs/TESTING.md) | How it was tested, and how to repeat it |
 | [docs/CLEAN-ROOM.md](docs/CLEAN-ROOM.md) | How it was made |
 | [SECURITY.md](SECURITY.md) | Reporting a security problem |

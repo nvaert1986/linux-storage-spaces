@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-m += dm-sspaces.o
 dm-sspaces-y := dm-sspaces-target.o sspaces_core.o
-# the core's KUnit suites, in kernels with KUnit (the test kernels)
-dm-sspaces-$(CONFIG_KUNIT) += sspaces_core_kunit.o
+# the core's KUnit suite, only in kernels with KUnit built in (the test
+# kernels); a distribution kernel with KUnit as a module builds without it
+ifeq ($(CONFIG_KUNIT),y)
+dm-sspaces-y += sspaces_core_kunit.o
+endif

@@ -23,8 +23,16 @@
 #                 running kernel's build tree; never loaded on the host)
 #   make quality  checkpatch --strict on every source file (the kernel
 #                 code without the userspace exceptions)
+#   make install  the tools and their manual pages (PREFIX, default
+#                 /usr/local; DESTDIR for packages); the kernel target is
+#                 built and installed separately (make kmod, or DKMS)
 #   make clean
 
+# the release version: include/sspaces.h (SSPACES_VERSION) is its one source
+VERSION := $(shell sed -n 's/^\#define SSPACES_VERSION[[:space:]]*"\(.*\)"/\1/p' include/sspaces.h)
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+MANDIR ?= $(PREFIX)/share/man
 CC ?= cc
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wshadow \
@@ -50,7 +58,7 @@ KDIR ?= /lib/modules/$(shell uname -r)/build
 
 .PHONY: itest-kernel
 .PHONY: all lib tools test fuzz kmod itest itest-read itest-nbd itest-check itest-table \
-	quality clean
+	quality install clean
 all: lib tools test
 
 lib: $(B)/libsspaces.a
@@ -79,10 +87,13 @@ $(B)/tests/%: tests/unit/%.c tests/unit/build.c tests/unit/build.h \
 test: $(addprefix $(B)/tests/,$(TESTS))
 	@set -e; for t in $^; do $$t; done
 
-$(B)/fuzz/%: fuzz/%.c $(LIB_SRC) include/sspaces.h lib/sspaces_int.h dm/sspaces_core.h
+$(B)/fuzz/%: fuzz/%.c $(LIB_SRC) include/sspaces.h lib/sspaces_int.h \
+		dm/sspaces_core.h fuzz/coverage-ignore.txt
 	@mkdir -p $(dir $@)
 	$(FUZZ_CC) -std=gnu11 -D_GNU_SOURCE -g -O1 -Iinclude -Ilib -Idm \
-		-fsanitize=fuzzer,address,undefined -o $@ $< $(LIB_SRC)
+		-fsanitize=fuzzer,address,undefined \
+		-fsanitize-coverage-ignorelist=fuzz/coverage-ignore.txt \
+		-o $@ $< $(LIB_SRC)
 
 fuzz: $(addprefix $(B)/fuzz/,$(FUZZERS))
 	@set -e; for f in $(FUZZERS); do mkdir -p $(B)/corpus/$$f; \
@@ -124,6 +135,12 @@ quality:
 	$(CHECKPATCH) --strict --no-tree --show-types -q --ignore \
 		SPDX_LICENSE_TAG -f dm/sspaces_core.[ch] dm/dm-sspaces-target.c \
 		dm/sspaces_core_kunit.c
+
+install: tools
+	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(MANDIR)/man8
+	install -m 0755 $(addprefix $(B)/,$(TOOLS)) $(DESTDIR)$(BINDIR)/
+	install -m 0644 $(addprefix man/,$(addsuffix .8,$(TOOLS))) \
+		$(DESTDIR)$(MANDIR)/man8/
 
 clean:
 	rm -rf $(B)

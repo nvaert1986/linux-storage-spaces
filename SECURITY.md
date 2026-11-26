@@ -14,8 +14,11 @@ notes.
 
 ## Supported releases
 
-There is no release yet: 1.0 is in development. Until it is out, fixes go
-into the development branch only.
+| Release | Security fixes |
+|---|---|
+| 1.0.x | yes, from 1.0.0 (the newest release) |
+
+A security problem is fixed in the newest release series; please use it.
 
 ## Threat model
 
