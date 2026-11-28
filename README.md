@@ -21,7 +21,7 @@ anything else. It comes as:
 The tools and the kernel target share one read engine, so they see a pool
 the same way.
 
-**Status:** release 1.0.0 ([RELEASE-NOTES.md](RELEASE-NOTES.md)).
+**Status:** release 1.0.1 ([RELEASE-NOTES.md](RELEASE-NOTES.md)).
 
 ## Safe by design
 

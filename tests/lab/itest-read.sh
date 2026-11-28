@@ -34,7 +34,10 @@ run() {	# name stale(0/1) disks...
 		   grep -q "does not match its parity\|copies differ" "$work/err"; then
 			echo "ok   $name: stale data detected ($(grep -o 'group unit.*' "$work/err" | head -1))"
 			detected=$((detected + 1))
-		elif grep -q "not read yet\|(Q-0[0-9][0-9])" "$work/err"; then
+		# refused by design: a mirror's dirty regions after a power cut
+		# (POOL-030; read per copy with --copy N), and readspace reads
+		# a pool with one user space only (POOL-032 has two)
+		elif grep -q "not read yet\|(Q-0[0-9][0-9])\|dirty regions; its copies may differ\|[0-9] user spaces" "$work/err"; then
 			echo "skip $name: $(head -1 "$work/err")"
 			refused=$((refused + 1))
 		else

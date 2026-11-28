@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH SSPACES-EXPORT 8 2026-11-26 "linux-storage-spaces 1.0.0" "System Administration"
+.TH SSPACES-EXPORT 8 2026-11-27 "linux-storage-spaces 1.0.1" "System Administration"
 .SH NAME
 sspaces-export \- export a Storage Spaces virtual disk read-only over nbd
 .SH SYNOPSIS
@@ -72,7 +72,9 @@ the file system's own checks (for example ReFS checksums) show which copy
 is right. Nothing picks a copy automatically. Mirror spaces only.
 .TP
 .B \-\-once
-Exit after the first client has disconnected.
+Exit after the first client that completed the handshake has
+disconnected; a connection that only lists the exports, aborts or names
+an unknown export does not count (nor does a port scan).
 .TP
 .BR \-h ", " \-\-help
 Show a short help text.
@@ -82,6 +84,19 @@ Show the version of linux-storage-spaces.
 .PP
 One client is served at a time. The export's name is the virtual disk's
 name; an empty name is accepted too.
+.SH SECURITY
+The export has no authentication: whoever can connect can read the
+whole virtual disk.
+The Unix socket is created for its owner only (no access for group or others).
+With
+.BR \-\-port ,
+any user of the machine can connect to the default loopback address, and
+with
+.B \-\-bind
+on another address, any host that reaches it; use the socket where
+possible.
+One client is served at a time; a client must finish the NBD handshake
+within 10 seconds, or it is disconnected.
 .SH EXIT STATUS
 .TP
 .B 0

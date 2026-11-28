@@ -16,7 +16,7 @@
 #include <stdint.h>
 
 /* the release (the Makefile, the tools' --version and the packages read it) */
-#define SSPACES_VERSION		"1.0.0"
+#define SSPACES_VERSION		"1.0.1"
 
 #define SSPACES_GUID_LEN	16
 #define SSPACES_GUID_STRLEN	39	/* "{8-4-4-4-12}" and the NUL */
@@ -371,6 +371,28 @@ typedef void (*sspaces_check_cb)(const struct sspaces_finding *f,
 int sspaces_check(const struct sspaces_set *set,
 		  const struct sspaces_check_opts *opts, sspaces_check_cb cb,
 		  void *ctx);
+/**
+ * sspaces_text() - a name or message for text output: control characters
+ *	(C0, DEL and the UTF-8 C1 range) as \\xHH per byte, so that a name
+ *	stored on disk cannot move the cursor, retitle the terminal or forge
+ *	lines (review S6); JSON output escapes on its own
+ * @s: the text (UTF-8)
+ *
+ * Return: @s itself when it holds no control character, else one of four
+ * rotating static buffers (not thread-safe; for the tools).
+ */
+const char *sspaces_text(const char *s);
+
+/**
+ * sspaces_parse_uint() - a decimal option value: digits only, nothing
+ *	after them, at most @max (review L12: atoi() took "3x" and wrapped)
+ * @s: the text
+ * @max: the largest value allowed
+ * @out: the value
+ *
+ * Return: 0, or -EINVAL.
+ */
+int sspaces_parse_uint(const char *s, unsigned long max, unsigned long *out);
 void sspaces_guid_str(const uint8_t guid[SSPACES_GUID_LEN],
 		      char out[SSPACES_GUID_STRLEN]);
 uint32_t sspaces_crc32(uint32_t crc, const void *buf, size_t len);

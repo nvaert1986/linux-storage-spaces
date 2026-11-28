@@ -197,8 +197,10 @@ int ssc_parse(struct ssc_space *sp, unsigned int argc, char **argv,
 		return -EINVAL;
 	}
 	sp->ext = ssc_calloc(sp->n_ext ? sp->n_ext : 1, sizeof(*sp->ext));
-	if (!sp->ext)
+	if (!sp->ext) {
+		fail(err, errlen, "out of memory");	/* review L26 */
 		return -ENOMEM;
+	}
 	for (i = 0; i < sp->n_ext; i++) {
 		struct ssc_extent *e = &sp->ext[i];
 
@@ -302,6 +304,12 @@ int ssc_validate(struct ssc_space *sp, char *err, size_t errlen)
 	u64 dcols, col_ext, groups, g;
 	u32 i, j, need;
 
+	/* the parser's limits, for tables userspace fills in (review L10) */
+	if (sp->n_members > SSC_MAX_MEMBERS || sp->n_ext > SSC_MAX_EXTENTS ||
+	    sp->n_ov > SSC_MAX_OVERLAY || sp->n_tails > SSC_MAX_OVERLAY * 64) {
+		fail(err, errlen, "table: more entries than a table holds");
+		return -EINVAL;
+	}
 	if (sp->res < SSC_SIMPLE || sp->res > SSC_PARITY ||
 	    !sp->columns || sp->columns > SSC_MAX_COLUMNS ||
 	    !(sp->res == SSC_SIMPLE ? sp->redundancy == 0 && sp->copies == 1 :
@@ -342,7 +350,8 @@ int ssc_validate(struct ssc_space *sp, char *err, size_t errlen)
 	for (i = 0; i < sp->n_ext; i++) {
 		const struct ssc_extent *e = &sp->ext[i], *p = i ? e - 1 : NULL;
 
-		if (e->vunit > (1ULL << 40) ||
+		/* size <= 2^60: units below 2^32, so vunit * UNIT cannot wrap */
+		if (e->vunit >= (1ULL << 32) ||
 		    (e->vunit * UNIT) % sp->group_bytes ||
 		    e->vunit * UNIT >= sp->size || e->column >= sp->columns ||
 		    (e->member >= sp->n_members && e->member != SSC_NO_MEMBER) ||
@@ -355,31 +364,48 @@ int ssc_validate(struct ssc_space *sp, char *err, size_t errlen)
 			return -EINVAL;
 		}
 	}
-	for (g = 0, i = 0; g < groups; g++) {
-		u64 v = g * sp->group_bytes / UNIT;
-		u32 col = 0;
+	/*
+	 * Group by group in the extent list (not one step per group: a thin
+	 * space of 2^60 bytes has 2^31 groups, review S3): every group listed
+	 * has each column with at least @copies extents (fewer drop the
+	 * comparison) and at most twice that (review S4: thousands would
+	 * multiply every read; a repair caught halfway lists the missing
+	 * member's copy beside the rebuilt one, F-MAP-011, POOL-030), and a
+	 * space that is not thin lists every group. The copy numbers may have
+	 * gaps (F-MAP-012: no renumbering after a repair); the order check
+	 * above keeps them distinct. Every present copy is read and compared,
+	 * so an extra one cannot give other data, only an error.
+	 */
+	for (i = 0, g = 0; i < sp->n_ext;) {
+		u64 v = sp->ext[i].vunit, at = v * UNIT / sp->group_bytes;
+		u32 col, c;
 
-		if (i >= sp->n_ext || sp->ext[i].vunit != v) {
-			if (sp->thin)
-				continue;
+		if (!sp->thin && at != g) {
 			fail(err, errlen, "table: group %llu has no extents",
 			     (unsigned long long)g);
 			return -EINVAL;
 		}
-		for (; i < sp->n_ext && sp->ext[i].vunit == v; i++) {
-			if (sp->ext[i].column == col)
-				col++;
-			else if (sp->ext[i].column != col - 1 || !col)
-				break;
+		g = at + 1;
+		for (col = 0; col < sp->columns; col++) {
+			for (c = 0; i < sp->n_ext && sp->ext[i].vunit == v &&
+			     sp->ext[i].column == col; c++, i++)
+				;
+			if (c < sp->copies || c > 2 * sp->copies) {
+				fail(err, errlen,
+				     "table: group %llu column %u has %u extents for %u copies",
+				     (unsigned long long)at, col, c, sp->copies);
+				return -EINVAL;
+			}
 		}
-		if (col != sp->columns) {
-			fail(err, errlen, "table: group %llu lacks a column",
-			     (unsigned long long)g);
+		if (i < sp->n_ext && sp->ext[i].vunit == v) {
+			fail(err, errlen, "table: group %llu has extra extents",
+			     (unsigned long long)at);
 			return -EINVAL;
 		}
 	}
-	if (i != sp->n_ext) {
-		fail(err, errlen, "table: extents outside the groups");
+	if (!sp->thin && g != groups) {
+		fail(err, errlen, "table: group %llu has no extents",
+		     (unsigned long long)g);
 		return -EINVAL;
 	}
 	/* overlay: sorted, apart, inside the space, sources and tails valid */
@@ -753,4 +779,26 @@ int ssc_read(const struct ssc_space *sp, const struct ssc_io *io,
 	}
 	return sp->n_ov ? apply_overlay(sp, io, scr, off0, buf, len0, err,
 					errlen) : 0;
+}
+
+/**
+ * ssc_table_args() - the arguments of @sp's table line after the target
+ *	type, as sspaces_table() writes them and ssc_parse() reads them
+ * @sp: the space
+ *
+ * Device-mapper splits a table line into an argv that it grows by doubling
+ * a kmalloc'd array (dm_split_args()), which stops at 524,288 entries: a
+ * space beyond SSC_TABLE_MAX_ARGS cannot be loaded in one table (review
+ * S11).
+ *
+ * Return: the number of arguments.
+ */
+u64 ssc_table_args(const struct ssc_space *sp)
+{
+	u64 n = 10 + (u64)sp->n_members + 1 + 6 * (u64)sp->n_ext + 1 + 1 + 1;
+	u32 i;
+
+	for (i = 0; i < sp->n_ov; i++)
+		n += 5 + 2 * (u64)sp->ov[i].nsrc;
+	return n;
 }

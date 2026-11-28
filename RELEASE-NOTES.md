@@ -1,3 +1,37 @@
+# linux-storage-spaces 1.0.1 release notes
+
+Release date: 2026-11-28. Release gate: passed on commit 5b4bf17
+(checks and fuzzing) during the night of 2026-11-27, with one documented
+exception: the kernel tests (itest-kernel on 6.18.64 module, 6.18.64
+KASAN and 7.3.5) were run again on b558286, which changes only the test
+VM's init (a console line that kernel messages could split under load):
+52 of 52 passed on each. A fix release after
+independent code reviews of 1.0.0; tool output and the data of every
+space on all 31 lab pools equal to 1.0.0.
+
+Fixes:
+- Kernel target: the constructor's error message no longer read after
+  free (S1); members with 4096-byte sectors work (S10); a table too large
+  for one dm table is refused with a message (S11, use sspaces-export);
+  buffers charged to the loading process (S7); --remove only removes
+  sspaces devices (L13).
+- Reading: copies per column checked (S4; a repair caught halfway, three
+  copies of two, still reads, F-MAP-011); a parity journal or cache is
+  refused (S9); the write-back cache is replayed from the checkpoint's own
+  sequence (older log pages could be replayed over a newer checkpoint),
+  line offsets and reuse checked (L21), a partial last line accepted
+  (L22); store copies and column records checked (L3, L5, L6, L15); a
+  member whose database copy cannot be read shows as stale (L4).
+- Scale: no quadratic work on large or crafted databases (S12) and thin
+  spaces (S2, S3).
+- Tools: sspaces-check --space with no match is not "consistent" (S5);
+  FAILED names its cause (G1, T5); control characters escaped (S6);
+  option values checked (L12); sspaces-export: handshake timeout,
+  owner-only socket, NBD error codes (S8, L29, L30, L32, T1).
+
+Tests: tests/lab/compare-release.sh (with --data), export-server.sh,
+kernel itests for S1, S10 (4kn) and L13.
+
 # linux-storage-spaces 1.0.0 release notes
 
 Release date: 2026-11-26. Release gate: passed on commit

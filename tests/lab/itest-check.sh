@@ -38,7 +38,7 @@ for p in "$dir"/pool[0-9][0-9][0-9]; do
 	scen=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("scenario") or "none")' "$p/meta.json")
 	stale=("$p"/stale-disk*.raw)
 	case $scen in
-	degrade)
+	degrade | midrepair)	# a member away: degraded (exit 4)
 		expect "$n" 4 "$p"/disk*.raw
 		expect "$n + stale member" 4 "$p"/disk*.raw "${stale[@]}" ;;
 	*)

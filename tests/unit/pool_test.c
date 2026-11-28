@@ -5,7 +5,9 @@
  * groups, health, and every refusal of the model's checks.
  */
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "build.h"
 #include "sspaces.h"
 #include "test.h"
@@ -209,6 +211,50 @@ static void test_mirror_parity(void)
 	CHECK(v && v->health == SSPACES_DEGRADED);
 	sspaces_free(s);
 
+	/* review L2: a two-way mirror with only copy 0, or copy 0 twice */
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&m);
+	r_extent(100, 0, 0, 0, 0, 1);
+	s = scan_members(3);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_FAILED);
+	sspaces_free(s);
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&m);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 0, 0, 0, 1, 1);
+	s = scan_members(3);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_FAILED);
+	sspaces_free(s);
+	/* F-MAP-011: a repair caught halfway, three records of two copies */
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&m);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 0, 0, 1, 1, 1);
+	r_extent(100, 0, 0, 2, 1, 3);
+	s = scan_members(3);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_HEALTHY);
+	sspaces_free(s);
+	/* F-MAP-012: copies 1 and 2 after a repair, no copy 0 */
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&m);
+	r_extent(100, 0, 0, 1, 0, 1);
+	r_extent(100, 0, 0, 2, 1, 1);
+	s = scan_members(3);
+	v = user_space(s);
+	CHECK(v && v->health == SSPACES_HEALTHY);
+	sspaces_free(s);
+
 	/* single parity, 3 columns: one missing is degraded, two failed */
 	r_reset();
 	r_drive(0);
@@ -404,6 +450,79 @@ static void test_members(void)
 		bi_free(&im[i]);
 }
 
+/* N drives, N spaces, N extents of the last space: the scan time in ns */
+static long many_records(unsigned int N)
+{
+	size_t size = 0x1000 + 64ULL * (4 * 3 * N + 16) + (1 << 20);
+	uint8_t g0[16], dg[16], sg2[16];
+	struct sspaces_err err;
+	struct sspaces_set *set;
+	struct timespec t0, t1;
+	const uint8_t *bufs[1];
+	size_t lens[1];
+	struct body b;
+	struct img im;
+	unsigned int i;
+
+	guid_fill(g0, 2);
+	bi_init(&im, size, 0);
+	bi_drive_hdr(&im, 3, pool_g, g0, 1);
+	bi_store_hdr(&im, pool_g, 5);
+	memset(&b, 0, sizeof(b));
+	bb_pool16(&b, pool_g, "examplepool");
+	bi_record(&im, 1, 16, &b);
+	for (i = 0; i < N; i++) {
+		memset(dg, 0, 16);
+		memcpy(dg, &i, sizeof(i));
+		dg[15] = 0x5a;
+		memset(&b, 0, sizeof(b));
+		bb_drive8(&b, 10 + i, i ? dg : g0, "disk");
+		bi_record(&im, 2, 8, &b);
+	}
+	for (i = 0; i < N; i++) {
+		struct sp17 x = { .id = 1000000 + i, .guid = sg2, .name = "s",
+				  .kind = 2, .size = (uint64_t)(N + 1) * UNIT,
+				  .thin = 1, .col_extent = UNIT, .resiliency = 1,
+				  .copies = 1, .columns = 1, .il_log2 = 18 };
+
+		memset(sg2, 0, 16);
+		memcpy(sg2, &i, sizeof(i));
+		sg2[15] = 0xa5;
+		memset(&b, 0, sizeof(b));
+		bb_space17(&b, &x);
+		bi_record(&im, 3, 17, &b);
+	}
+	for (i = 0; i < N; i++) {
+		memset(&b, 0, sizeof(b));
+		bb_extent6(&b, 1000000 + N - 1, i, 0, 0, 10 + N - 1 - i / 28,
+			   1 + i % 28);
+		bi_record(&im, 4, 6, &b);
+	}
+	bufs[0] = im.buf;
+	lens[0] = im.size;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	set = sspaces_scan_mem(bufs, lens, 1, &err);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	CHECK(set && set->n_pools == 1 && !set->pools[0].error.code &&
+	      set->pools[0].n_spaces == N);
+	sspaces_free(set);
+	bi_free(&im);
+	return (t1.tv_sec - t0.tv_sec) * 1000000000L +
+	       (t1.tv_nsec - t0.tv_nsec);
+}
+
+/*
+ * Review S12: building a pool must not grow quadratically with its
+ * records (1.0.0: 4 times the time for twice the records; now about 2):
+ * a growth ratio, not a fixed time, so a loaded machine does not matter
+ */
+static void test_many_records(void)
+{
+	long t1 = many_records(8000), t2 = many_records(16000);
+
+	CHECK(t2 < 3 * t1 + 20000000L);
+}
+
 int main(void)
 {
 	int i;
@@ -418,5 +537,6 @@ int main(void)
 	RUN(test_tier_thin);
 	RUN(test_refusals);
 	RUN(test_members);
+	RUN(test_many_records);
 	TEST_DONE("pool_test");
 }

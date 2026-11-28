@@ -269,7 +269,11 @@ struct sspaces_set *ss_scan(struct ss_dev *devs, unsigned int n,
 		struct cand c;
 
 		pool_of[i] = UINT32_MAX;
-		if (probe(&devs[i], &c, &e)) {
+		ret = probe(&devs[i], &c, &e);
+		/* out of memory ends the scan, not this member (review L17) */
+		if (ret == -ENOMEM)
+			goto nomem;
+		if (ret) {
 			if (add_failed(s, devs[i].path, &e))
 				goto nomem;
 			continue;
@@ -479,6 +483,7 @@ void ss_health_refresh(struct sspaces_set *set)
 		struct sspaces_pool *p = &set->pools[i];
 		struct ss_stale *st;
 		u8 *old;
+		int k1;
 
 		if (p->error.code)
 			continue;
@@ -490,12 +495,19 @@ void ss_health_refresh(struct sspaces_set *set)
 			continue;
 		}
 		/* the stores first: which members are behind */
+		k1 = ss_find_kind1(p);
 		for (j = 0; j < p->n_spaces; j++) {
 			struct sspaces_space *s = &p->spaces[j];
 			struct sspaces_err err;
 
-			if (ss_stale_load2(set, p, s, &st[j], old, &err))
+			if (ss_stale_load2(set, p, s, &st[j], old, k1, &err)) {
 				memset(&st[j], 0, sizeof(st[j]));
+				/*
+				 * a store there but unreadable, not none (L3);
+				 * the kind 1 space holds the stores, it has none
+				 */
+				st[j].failed = k1 >= 0 && (int)j != k1;
+			}
 			for (k = 0; st[j].used && k < s->n_extents; k++) {
 				struct sspaces_drive *d =
 					&p->drives[s->extents[k].drive];
@@ -514,6 +526,14 @@ void ss_health_refresh(struct sspaces_set *set)
 		for (j = 0; j < p->n_spaces; j++) {
 			ss_space_health(p, &p->spaces[j],
 					st[j].used ? &st[j] : NULL);
+			/*
+			 * review L3: without its column records the space is
+			 * not known to be in step: Warning, not Healthy (the
+			 * reader refuses it with the store's own message)
+			 */
+			if (st[j].failed &&
+			    p->spaces[j].health == SSPACES_HEALTHY)
+				p->spaces[j].health = SSPACES_DEGRADED;
 			ss_stale_free(&st[j]);
 		}
 		ss_needed_health(p);
@@ -521,4 +541,53 @@ void ss_health_refresh(struct sspaces_set *set)
 		free(st);
 		free(old);
 	}
+}
+
+#define TEXT_SLOTS	4
+#define TEXT_BYTES	2048
+
+const char *sspaces_text(const char *s)
+{
+	static char buf[TEXT_SLOTS][TEXT_BYTES];
+	static unsigned int slot;
+	const unsigned char *p;
+	char *o;
+	size_t n = 0;
+	bool any = false;
+
+	for (p = (const unsigned char *)s; *p; p++)
+		if (*p < 0x20 || *p == 0x7F ||
+		    (*p == 0xC2 && p[1] >= 0x80 && p[1] <= 0x9F))
+			any = true;
+	if (!any)
+		return s;
+	o = buf[slot++ % TEXT_SLOTS];
+	for (p = (const unsigned char *)s; *p && n + 9 < TEXT_BYTES; p++) {
+		if (*p < 0x20 || *p == 0x7F) {
+			n += (size_t)snprintf(o + n, TEXT_BYTES - n, "\\x%02x", *p);
+		} else if (*p == 0xC2 && p[1] >= 0x80 && p[1] <= 0x9F) {
+			n += (size_t)snprintf(o + n, TEXT_BYTES - n,
+					      "\\xc2\\x%02x", p[1]);
+			p++;
+		} else {
+			o[n++] = (char)*p;
+		}
+	}
+	o[n] = 0;
+	return o;
+}
+
+int sspaces_parse_uint(const char *s, unsigned long max, unsigned long *out)
+{
+	unsigned long v = 0;
+
+	if (!*s)
+		return -EINVAL;
+	for (; *s; s++) {
+		if (*s < '0' || *s > '9' || v > (max - (unsigned long)(*s - '0')) / 10)
+			return -EINVAL;
+		v = v * 10 + (unsigned long)(*s - '0');
+	}
+	*out = v;
+	return 0;
 }

@@ -17,6 +17,7 @@
  *
  * Table: see sspaces_core.h and the manual page of sspaces-setup.
  */
+#include <linux/atomic.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
 #include <linux/device-mapper.h>
@@ -64,9 +65,8 @@ struct sspaces_work {
 static int member_read(void *ctx, u32 member, u64 off, void *buf, size_t len)
 {
 	struct sspaces_c *sc = ctx;
-	u64 first = off >> SECTOR_SHIFT;
-	u64 last = (off + len + SECTOR_SIZE - 1) >> SECTOR_SHIFT;
-	size_t span = (size_t)((last - first) << SECTOR_SHIFT);
+	u64 lbs, start, end, first, last;
+	size_t span;
 	struct dm_io_region where;
 	struct dm_io_request req = {
 		.bi_opf = REQ_OP_READ | REQ_SYNC,
@@ -75,8 +75,20 @@ static int member_read(void *ctx, u32 member, u64 off, void *buf, size_t len)
 	unsigned long error_bits = 0;
 	int ret;
 
-	if (member >= sc->sp.n_members || !sc->dev[member] ||
-	    span > sc->bounce_len)
+	if (member >= sc->sp.n_members || !sc->dev[member])
+		return -EIO;
+	/*
+	 * Whole logical blocks of the member: the block layer refuses a bio
+	 * that is not (bio_unaligned()), so a 4Kn member failed every read
+	 * that was not 4 KiB aligned (review S10)
+	 */
+	lbs = bdev_logical_block_size(sc->dev[member]->bdev);
+	start = round_down(off, lbs);
+	end = round_up(off + len, lbs);
+	first = start >> SECTOR_SHIFT;
+	last = end >> SECTOR_SHIFT;
+	span = (size_t)(end - start);
+	if (span > sc->bounce_len)
 		return -EIO;
 	where.bdev = sc->dev[member]->bdev;
 	where.sector = first;
@@ -86,7 +98,7 @@ static int member_read(void *ctx, u32 member, u64 off, void *buf, size_t len)
 	ret = dm_io(&req, 1, &where, &error_bits, NULL, IOPRIO_DEFAULT);
 	if (ret || error_bits)
 		return -EIO;
-	memcpy(buf, sc->bounce + (off - (first << SECTOR_SHIFT)), len);
+	memcpy(buf, sc->bounce + (off - start), len);
 	return 0;
 }
 
@@ -157,17 +169,39 @@ static void sspaces_free_c(struct dm_target *ti, struct sspaces_c *sc)
 	kfree(sc);
 }
 
+/*
+ * Device-mapper prints ti->error after a failed constructor returns
+ * (dm_table_add_target()), when the target's context is freed already: the
+ * parser's message is copied into one of a few static buffers first (review
+ * S1). The last byte of each is never written, so a read stays inside even
+ * when concurrent failures reuse a buffer (the text may then be garbled).
+ */
+#define CTR_ERR_SLOTS	8
+#define CTR_ERR_LEN	128
+
+static char ctr_err[CTR_ERR_SLOTS][CTR_ERR_LEN + 1];
+static atomic_t ctr_err_next = ATOMIC_INIT(0);
+
+static char *keep_error(const char *msg)
+{
+	char *b = ctr_err[(unsigned int)atomic_inc_return(&ctr_err_next) %
+			  CTR_ERR_SLOTS];
+
+	strscpy(b, msg, CTR_ERR_LEN);
+	return b;
+}
+
 static int sspaces_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 {
 	struct sspaces_c *sc;
-	unsigned int i;
+	unsigned int i, lbs_max = SECTOR_SIZE;
 	int ret;
 
 	if (dm_table_get_mode(ti->table) & BLK_OPEN_WRITE) {
 		ti->error = "the table must be loaded read-only";
 		return -EINVAL;
 	}
-	sc = kzalloc(sizeof(*sc), GFP_KERNEL);
+	sc = kzalloc(sizeof(*sc), GFP_KERNEL_ACCOUNT);
 	if (!sc) {
 		ti->error = "out of memory";
 		return -ENOMEM;
@@ -175,7 +209,7 @@ static int sspaces_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	mutex_init(&sc->lock);
 	ret = ssc_parse(&sc->sp, argc, argv, sc->err, sizeof(sc->err));
 	if (ret) {
-		ti->error = sc->err;
+		ti->error = keep_error(sc->err);	/* sc is freed now */
 		kfree(sc);
 		return ret;
 	}
@@ -195,6 +229,8 @@ static int sspaces_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 			ti->error = "cannot open a member device";
 			goto bad;
 		}
+		lbs_max = max(lbs_max,
+			      bdev_logical_block_size(sc->dev[i]->bdev));
 	}
 	ret = -ENOMEM;
 	ti->error = "out of memory";
@@ -202,8 +238,8 @@ static int sspaces_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	/* the longest member read: a row of pieces, plus alignment */
 	sc->bounce_len = (size_t)sc->sp.columns * sc->sp.interleave +
-			 2 * SECTOR_SIZE;
-	sc->bounce = vmalloc(sc->bounce_len);
+			 2 * (size_t)lbs_max;
+	sc->bounce = __vmalloc(sc->bounce_len, GFP_KERNEL_ACCOUNT);
 	sc->client = dm_io_client_create();
 	/* unbound: no CPU affinity needed; newer kernels require the choice */
 	sc->wq = alloc_workqueue("kdmsspacesd", WQ_MEM_RECLAIM | WQ_UNBOUND, 1);

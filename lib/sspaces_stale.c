@@ -16,7 +16,8 @@
 #define STORE_SPAN	(4ULL << 20)	/* one store per space, F-DB-012 */
 #define POOL_V2025	29
 
-static int find_kind1(const struct sspaces_pool *p)
+/* the single kind 1 space: its index, -1 none, -2 more than one */
+int ss_find_kind1(const struct sspaces_pool *p)
 {
 	unsigned int i;
 	int found = -1;
@@ -44,8 +45,20 @@ static int load_copy(const struct sspaces_set *set,
 	u8 sig[8];
 	int ret;
 
-	part.start = m->part_start + SS_DATA_AREA + e->dunit * SSPACES_UNIT +
-		     at - SS_STORE_OFF;
+	u64 base = m->part_start + SS_DATA_AREA + e->dunit * SSPACES_UNIT;
+	u64 pend = m->part_start + m->part_size;
+
+	/*
+	 * review L15: the store (it starts SS_STORE_OFF before @at) inside
+	 * the member's partition; @at is bounded by the caller, so nothing
+	 * here wraps
+	 */
+	if (base < m->part_start + SS_STORE_OFF || base > pend ||
+	    at > pend - base || STORE_SPAN > pend - base - at)
+		return ss_fail(err, -EINVAL,
+			       "space %s: its store lies outside the member's partition",
+			       s->name);
+	part.start = base + at - SS_STORE_OFF;
 	part.size = SS_STORE_OFF + STORE_SPAN;
 	ret = ss_dev_read(d, part.start + SS_STORE_OFF, sig, sizeof(sig), err);
 	if (ret)
@@ -103,7 +116,7 @@ int ss_stale_load(const struct sspaces_set *set,
 		  const struct sspaces_pool *p, const struct sspaces_space *s,
 		  struct ss_stale *st, struct sspaces_err *err)
 {
-	return ss_stale_load2(set, p, s, st, NULL, err);
+	return ss_stale_load2(set, p, s, st, NULL, ss_find_kind1(p), err);
 }
 
 /**
@@ -114,13 +127,16 @@ int ss_stale_load(const struct sspaces_set *set,
  * @st: the result
  * @old: when not NULL, entry m is set for each member m whose copy of the
  *	store is older than the current one (F-MAP-014: it was away)
+ * @k1_ix: ss_find_kind1() of @p, looked up once by a caller that loads
+ *	every space (review S12)
  * @err: error
  *
  * Return: 0 or a negative errno.
  */
 int ss_stale_load2(const struct sspaces_set *set,
 		   const struct sspaces_pool *p, const struct sspaces_space *s,
-		   struct ss_stale *st, u8 *old, struct sspaces_err *err)
+		   struct ss_stale *st, u8 *old, int k1_ix,
+		   struct sspaces_err *err)
 {
 	const struct sspaces_space *k1;
 	struct ss_db *dbs = NULL;
@@ -132,12 +148,16 @@ int ss_stale_load2(const struct sspaces_set *set,
 	memset(st, 0, sizeof(*st));
 	if (p->version != POOL_V2025)
 		return 0;
-	k = find_kind1(p);
+	k = k1_ix;
 	if (k < 0)
 		return ss_fail(err, -EOPNOTSUPP,
 			       "space %s: no single kind 1 space for its store",
 			       s->name);
 	k1 = &p->spaces[k];
+	/* a store index from the database: bounded before it is multiplied */
+	if (s->store_index > (1ULL << 40))
+		return ss_fail(err, -EINVAL, "space %s: store index %llu",
+			       s->name, (unsigned long long)s->store_index);
 	at = s->store_index * STORE_SPAN;
 	if (k1->columns != 1 || s->store_index >= k1->col_extent / STORE_SPAN)
 		return ss_fail(err, -EOPNOTSUPP,
@@ -206,6 +226,28 @@ int ss_stale_load2(const struct sspaces_set *set,
 			      s->name);
 		goto out;
 	}
+
+	/*
+	 * every present member the newest store's list names holds a valid
+	 * store (F-DB-012, Q-012); a listed copy without one (no signature, a
+	 * bad CRC) is damage, not "not a holder" (review L5: a wiped newest
+	 * copy would otherwise let an older store make stale extents read as
+	 * in step). An older sequence on a listed member is a member that was
+	 * away (POOL-012, 013 with their returned member): F-MAP-014, below.
+	 */
+	for (i = 0; i < k1->n_extents; i++) {
+		const struct sspaces_drive *d = &p->drives[k1->extents[i].drive];
+		int bad = 0;
+
+		if (d->member < 0 || !listed(&dbs[best], d->guid, &bad) || bad)
+			continue;
+		if (!dbs[i].hdr_ok) {
+			ret = ss_fail(err, -EINVAL,
+				      "space %s: a listed copy of its store is missing or damaged",
+				      s->name);
+			goto out;
+		}
+	}
 	/* every column record names an extent that is not in step */
 	for (i = 0; i < dbs[best].n_records; i++) {
 		const struct sspaces_record *r = &dbs[best].records[i];
@@ -224,7 +266,9 @@ int ss_stale_load2(const struct sspaces_set *set,
 		}
 		ret = ss_rec_decode(r, &f, &e2);
 		g = f.k[SS_K_GROUP].v;
+		/* a group start, as a whole group (review L6) */
 		if (!ret && (g % SSPACES_UNIT || g >= s->size ||
+			     (g / SSPACES_UNIT) % s->group_units ||
 			     f.k[SS_K_COLUMN].v >= s->columns ||
 			     f.k[SS_K_COPY].v > UINT32_MAX ||
 			     f.k[SS_K_STATE].v > 8))

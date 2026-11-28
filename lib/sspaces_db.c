@@ -214,7 +214,7 @@ int ss_db_read(const struct ss_dev *d, const struct ss_part *part,
 	       struct sspaces_err *err)
 {
 	u8 hdr[SS_STORE_SIZE];
-	struct ss_store st;
+	struct ss_store st = { 0 };	/* set by ss_store_parse(); zeroed for gcc -flto */
 	struct sspaces_err e;
 	struct frag *f = NULL;
 	u32 n = 0;

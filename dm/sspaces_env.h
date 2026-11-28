@@ -14,7 +14,12 @@
 #include <linux/string.h>
 #include <linux/types.h>
 
-#define ssc_calloc(n, size)	kvcalloc(n, size, GFP_KERNEL)
+/*
+ * charged to the memory cgroup of the process that loads the table: the
+ * buffers follow the table's values, up to about 3 GiB per space (review
+ * S7), so a limit on the loader stops them, not the whole system
+ */
+#define ssc_calloc(n, size)	kvcalloc(n, size, GFP_KERNEL_ACCOUNT)
 #define ssc_kfree(p)		kvfree(p)
 
 #else /* userspace */

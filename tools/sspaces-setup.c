@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +65,42 @@ static int dm_simple(int fd, unsigned long cmd, const char *name,
 	return ioctl(fd, cmd, &io);
 }
 
+/*
+ * remove @name after a failed create; say so when even that fails, so no
+ * empty device is left behind unnoticed (review L28)
+ */
+static void dm_cleanup(int fd, const char *name)
+{
+	if (dm_simple(fd, DM_DEV_REMOVE, name, 0))
+		fprintf(stderr, "sspaces-setup: %s left behind: %s (dmsetup remove it)\n",
+			sspaces_text(name), strerror(errno));
+}
+
+/*
+ * the live table of @name has the sspaces target, or no table at all (an
+ * empty device left by a failed setup): only then --remove removes it
+ * (review L13: not any device-mapper device by name)
+ */
+static int is_ours(int fd, const char *name)
+{
+	union {
+		struct dm_ioctl io;
+		char b[sizeof(struct dm_ioctl) + 4096];
+	} u;
+	const struct dm_target_spec *ts;
+
+	dm_init(&u.io, sizeof(u), name);
+	if (ioctl(fd, DM_TABLE_STATUS, &u.io))
+		return -1;
+	if (!u.io.target_count)
+		return 1;
+	if (u.io.data_start + sizeof(*ts) > u.io.data_size)
+		return 0;
+	ts = (const struct dm_target_spec *)(u.b + u.io.data_start);
+	return u.io.target_count == 1 &&
+	       !strncmp(ts->target_type, "sspaces", DM_MAX_TYPE_NAME);
+}
+
 /* create @name read-only with the one target line @table */
 static int dm_create(const char *name, const char *table)
 {
@@ -90,7 +127,7 @@ static int dm_create(const char *name, const char *table)
 	if (!io)
 		goto out;
 	if (dm_simple(fd, DM_DEV_CREATE, name, 0)) {
-		fprintf(stderr, "sspaces-setup: create %s: %s\n", name,
+		fprintf(stderr, "sspaces-setup: create %s: %s\n", sspaces_text(name),
 			strerror(errno));
 		goto out;
 	}
@@ -105,14 +142,14 @@ static int dm_create(const char *name, const char *table)
 	if (ioctl(fd, DM_TABLE_LOAD, io)) {
 		fprintf(stderr, "sspaces-setup: load the table: %s (see the kernel log)\n",
 			strerror(errno));
-		dm_simple(fd, DM_DEV_REMOVE, name, 0);
+		dm_cleanup(fd, name);
 		goto out;
 	}
 	/* resume: the device goes live */
 	if (dm_simple(fd, DM_DEV_SUSPEND, name, 0)) {
-		fprintf(stderr, "sspaces-setup: resume %s: %s\n", name,
+		fprintf(stderr, "sspaces-setup: resume %s: %s\n", sspaces_text(name),
 			strerror(errno));
-		dm_simple(fd, DM_DEV_REMOVE, name, 0);
+		dm_cleanup(fd, name);
 		goto out;
 	}
 	ret = 0;
@@ -130,9 +167,20 @@ static int dm_remove(const char *name)
 		perror(CONTROL);
 		return 1;
 	}
+	ret = is_ours(fd, name);
+	if (ret <= 0) {
+		if (ret < 0)
+			fprintf(stderr, "sspaces-setup: remove %s: %s\n",
+				sspaces_text(name), strerror(errno));
+		else
+			fprintf(stderr, "sspaces-setup: %s is not an sspaces device: not removed\n",
+				sspaces_text(name));
+		close(fd);
+		return 1;
+	}
 	ret = dm_simple(fd, DM_DEV_REMOVE, name, 0);
 	if (ret)
-		fprintf(stderr, "sspaces-setup: remove %s: %s\n", name,
+		fprintf(stderr, "sspaces-setup: remove %s: %s\n", sspaces_text(name),
 			strerror(errno));
 	close(fd);
 	return ret ? 1 : 0;
@@ -169,6 +217,7 @@ static int pick_space(const struct sspaces_set *s, const char *want,
 
 int main(int argc, char **argv)
 {
+	unsigned long v;
 	static const struct option opts[] = {
 		{ "name", required_argument, NULL, 'n' },
 		{ "space", required_argument, NULL, 's' },
@@ -202,7 +251,10 @@ int main(int argc, char **argv)
 		case 'r':
 			return dm_remove(optarg);
 		case 'c':
-			copy = atoi(optarg);
+			if (sspaces_parse_uint(optarg, INT_MAX, &v))
+				copy = -1;
+			else
+				copy = (int)v;
 			if (copy < 0) {
 				print_usage(stderr);
 				return 2;
@@ -237,11 +289,11 @@ int main(int argc, char **argv)
 	s = sspaces_scan((const char *const *)argv + optind,
 			 (unsigned int)(argc - optind), &err);
 	if (!s) {
-		fprintf(stderr, "sspaces-setup: %s\n", err.msg);
+		fprintf(stderr, "sspaces-setup: %s\n", sspaces_text(err.msg));
 		return 1;
 	}
 	for (i = 0; i < s->n_failed; i++)
-		fprintf(stderr, "sspaces-setup: %s\n", s->failed[i].err.msg);
+		fprintf(stderr, "sspaces-setup: %s\n", sspaces_text(s->failed[i].err.msg));
 	for (i = 0; i < s->n_pools; i++)
 		if (s->pools[i].error.code)
 			fprintf(stderr, "sspaces-setup: %s\n",
@@ -260,7 +312,7 @@ int main(int argc, char **argv)
 		c = sspaces_space_open2(s, pool, space, &oo, &r, &err);
 	}
 	if (c || sspaces_table(r, &table, &err)) {
-		fprintf(stderr, "sspaces-setup: %s\n", err.msg);
+		fprintf(stderr, "sspaces-setup: %s\n", sspaces_text(err.msg));
 		goto out;
 	}
 	if (table_only) {
@@ -281,7 +333,7 @@ int main(int argc, char **argv)
 	}
 	if (!dm_create(name, table)) {
 		fprintf(stderr, "sspaces-setup: /dev/mapper/%s is ready (read-only)\n",
-			name);
+			sspaces_text(name));
 		rc = 0;
 	}
 out:

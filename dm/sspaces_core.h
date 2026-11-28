@@ -20,6 +20,8 @@
 #define SSC_MAX_COLUMNS		64
 #define SSC_MAX_COPIES		3
 #define SSC_MAX_EXTENTS		BIT(22)
+/* arguments of one table line the kernel can split (review S11) */
+#define SSC_TABLE_MAX_ARGS	524280U
 #define SSC_MAX_OVERLAY		BIT(22)
 #define SSC_MIN_INTERLEAVE	512
 #define SSC_MAX_INTERLEAVE	(16U << 20)
@@ -157,6 +159,7 @@ int ssc_read(const struct ssc_space *sp, const struct ssc_io *io,
 	     struct ssc_scratch *scr, u64 off, void *buf, size_t len,
 	     char *err, size_t errlen);
 int ssc_validate(struct ssc_space *sp, char *err, size_t errlen);
+u64 ssc_table_args(const struct ssc_space *sp);
 
 u8 ssc_gf_mul(u8 a, u8 b);
 u8 ssc_gf_inv(u8 a);

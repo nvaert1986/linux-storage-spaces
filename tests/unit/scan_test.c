@@ -273,6 +273,9 @@ static void test_copies(void)
 	if (s && s->n_pools == 1) {
 		CHECK(s->pools[0].members[2].db_err.code == -EINVAL);
 		CHECK(s->pools[0].seq == 6 && s->pools[0].db_member == 0);
+		/* review L4: that member may be behind: stale, Warning */
+		CHECK(s->pools[0].members[2].stale);
+		CHECK(!s->pools[0].members[0].stale);
 	}
 	sspaces_free(s);
 
@@ -375,6 +378,32 @@ static void test_guid_str(void)
 	CHECK(!strcmp(s, "{a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf}"));
 }
 
+/* review L12: option values, digits only and in range */
+static void test_parse_uint(void)
+{
+	unsigned long v = 7;
+
+	CHECK(!sspaces_parse_uint("8080", 65535, &v) && v == 8080);
+	CHECK(!sspaces_parse_uint("65535", 65535, &v) && v == 65535);
+	CHECK(sspaces_parse_uint("65536", 65535, &v) == -EINVAL);
+	CHECK(sspaces_parse_uint("3x", 65535, &v) == -EINVAL);
+	CHECK(sspaces_parse_uint("", 65535, &v) == -EINVAL);
+	CHECK(sspaces_parse_uint("-1", 65535, &v) == -EINVAL);
+	CHECK(sspaces_parse_uint("99999999999999999999999", ~0UL, &v) == -EINVAL);
+}
+
+/* review S6: control characters in text output as \xHH */
+static void test_text(void)
+{
+	const char *plain = "space1 \xc3\xa9t\xc3\xa9";
+
+	CHECK(sspaces_text(plain) == plain);
+	CHECK(!strcmp(sspaces_text("a\x1b]0;x\x07\x62"), "a\\x1b]0;x\\x07b"));
+	CHECK(!strcmp(sspaces_text("\xc2\x9b\x32J\x7f\n"),
+		      "\\xc2\\x9b2J\\x7f\\x0a"));
+	CHECK(!strcmp(sspaces_text("\xc2\xa0ok"), "\xc2\xa0ok"));
+}
+
 int main(void)
 {
 	int i;
@@ -383,6 +412,8 @@ int main(void)
 	guid_fill(pool_b, 2);
 	for (i = 0; i < 8; i++)
 		guid_fill(drv[i], (uint8_t)(10 + i));
+	RUN(test_text);
+	RUN(test_parse_uint);
 	RUN(test_crc);
 	RUN(test_guid_str);
 	RUN(test_valid);

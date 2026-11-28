@@ -109,23 +109,32 @@ static u64 row_bytes(const struct sspaces_space *s)
 	return cols * s->interleave;
 }
 
-/* read every row (or one in N) and report the rows that do not match */
-static void check_rows(struct ctx *c, struct sspaces_reader *r,
-		       const struct sspaces_space *s, unsigned int pi,
-		       unsigned int si, unsigned int sample)
+/* a run of rows that failed the same way, reported as one finding */
+struct bad_run {
+	u64 off, len;
+	int sev;
+	char msg[SSPACES_MSG_LEN];
+};
+
+static void flush_run(struct ctx *c, struct bad_run *b, unsigned int pi,
+		      unsigned int si)
+{
+	if (b->len)
+		report(c, b->sev, (int)pi, (int)si, -1, b->off, b->len, "%s",
+		       b->msg);
+	b->len = 0;
+}
+
+/* read the rows from @from to @to (or one in N) */
+static void check_range(struct ctx *c, struct sspaces_reader *r,
+			const struct sspaces_space *s, unsigned int pi,
+			unsigned int si, unsigned int sample, u8 *buf,
+			u64 from, u64 to, struct bad_run *b)
 {
 	u64 rb = row_bytes(s), gb = s->group_units * SSPACES_UNIT;
-	u64 nrows = gb / rb, off, bad_off = 0, bad_len = 0;
-	char bad_msg[SSPACES_MSG_LEN] = "";
-	int bad_sev = 0;
-	u8 *buf = malloc(rb);
+	u64 nrows = gb / rb, off;
 
-	if (!buf) {
-		report(c, SSPACES_UNCHECKED, (int)pi, (int)si, -1, 0, 0,
-		       "space %s: out of memory", s->name);
-		return;
-	}
-	for (off = 0; off < s->size; off += rb) {
+	for (off = from; off < to; off += rb) {
 		u64 row = (off % gb) / rb, len = rb;
 		struct sspaces_err err;
 		int sev;
@@ -133,29 +142,59 @@ static void check_rows(struct ctx *c, struct sspaces_reader *r,
 		if (sample > 1 && row % sample && row != 0 &&
 		    row != nrows - 1)
 			continue;
-		if (len > s->size - off)
-			len = s->size - off;
+		if (len > to - off)
+			len = to - off;
 		if (!sspaces_read(r, off, buf, (size_t)len, &err))
 			continue;
 		/* copies or parity that differ: an inconsistency */
 		sev = strstr(err.msg, "differ") ||
 		      strstr(err.msg, "does not match") ?
 		      SSPACES_ERROR : SSPACES_UNCHECKED;
-		if (bad_len && bad_off + bad_len == off && bad_sev == sev) {
-			bad_len += len;
+		if (b->len && b->off + b->len == off && b->sev == sev) {
+			b->len += len;
 			continue;
 		}
-		if (bad_len)
-			report(c, bad_sev, (int)pi, (int)si, -1, bad_off,
-			       bad_len, "%s", bad_msg);
-		bad_off = off;
-		bad_len = len;
-		bad_sev = sev;
-		snprintf(bad_msg, sizeof(bad_msg), "%s", err.msg);
+		flush_run(c, b, pi, si);
+		b->off = off;
+		b->len = len;
+		b->sev = sev;
+		snprintf(b->msg, sizeof(b->msg), "%s", err.msg);
 	}
-	if (bad_len)
-		report(c, bad_sev, (int)pi, (int)si, -1, bad_off, bad_len,
-		       "%s", bad_msg);
+}
+
+/*
+ * read every row (or one in N) and report the rows that do not match; a
+ * thin space only where it has extents: the rest reads as zeros and has
+ * nothing to compare (review S2: a thin space may declare up to 2^60
+ * bytes)
+ */
+static void check_rows(struct ctx *c, struct sspaces_reader *r,
+		       const struct sspaces_space *s, unsigned int pi,
+		       unsigned int si, unsigned int sample)
+{
+	u64 gb = s->group_units * SSPACES_UNIT;
+	struct bad_run b = { 0 };
+	unsigned int i = 0;
+	u8 *buf = malloc(row_bytes(s));
+
+	if (!buf) {
+		report(c, SSPACES_UNCHECKED, (int)pi, (int)si, -1, 0, 0,
+		       "space %s: out of memory", s->name);
+		return;
+	}
+	if (!s->thin)
+		check_range(c, r, s, pi, si, sample, buf, 0, s->size, &b);
+	while (s->thin && i < s->n_extents) {
+		u64 v = s->extents[i].vunit, from = v * SSPACES_UNIT;
+
+		while (i < s->n_extents && s->extents[i].vunit == v)
+			i++;
+		if (from < s->size)
+			check_range(c, r, s, pi, si, sample, buf, from,
+				    s->size - from < gb ? s->size : from + gb,
+				    &b);
+	}
+	flush_run(c, &b, pi, si);
 	free(buf);
 }
 
@@ -171,8 +210,10 @@ static void check_space(struct ctx *c, const struct sspaces_set *set,
 	check_store(c, set, p, pi, si);
 	if (s->health == SSPACES_FAILED) {
 		report(c, SSPACES_ERROR, (int)pi, (int)si, -1, 0, 0,
-		       "space %s cannot be read: more drives missing than it tolerates",
-		       s->name);
+		       "space %s cannot be read: %s", s->name,
+		       ss_copies_ok_tree(p, s) ?
+		       "more drives missing than it tolerates" :
+		       "an extent group has fewer copies than the space, more than twice as many, or one twice (G1)");
 		return;
 	}
 	/* a mirror's dirty regions: a warning; its copies are compared below */
@@ -214,7 +255,7 @@ int sspaces_check(const struct sspaces_set *set,
 		  void *ctx)
 {
 	struct ctx c = { cb, ctx, 0 };
-	unsigned int i, j, k;
+	unsigned int i, j, k, n_checked = 0, n_pools = 0;
 
 	for (i = 0; i < set->n_failed; i++)
 		report(&c, SSPACES_UNCHECKED, -1, -1, -1, 0, 0, "%s",
@@ -222,6 +263,8 @@ int sspaces_check(const struct sspaces_set *set,
 	for (i = 0; i < set->n_pools; i++) {
 		const struct sspaces_pool *p = &set->pools[i];
 
+		if (!p->error.code)
+			n_pools++;
 		if (p->error.code) {
 			report(&c, p->error.code == -EINVAL ? SSPACES_ERROR :
 			       SSPACES_UNCHECKED, (int)i, -1, -1, 0, 0, "%s",
@@ -262,6 +305,7 @@ int sspaces_check(const struct sspaces_set *set,
 		for (j = 0; j < p->n_spaces; j++) {
 			if (!wanted(p, j, opts ? opts->space : NULL))
 				continue;
+			n_checked++;
 			check_space(&c, set, p, i, j, opts);
 			/* the internal spaces needed to read it */
 			for (k = 0; k < p->n_spaces; k++) {
@@ -274,5 +318,13 @@ int sspaces_check(const struct sspaces_set *set,
 			}
 		}
 	}
+	/* review S5: a check of nothing is not "consistent" */
+	if (opts && opts->space && !n_checked)
+		report(&c, SSPACES_UNCHECKED, -1, -1, -1, 0, 0,
+		       "no virtual disk named %s: nothing was checked",
+		       opts->space);
+	else if (!n_checked && n_pools)	/* not when every pool was refused (T5) */
+		report(&c, SSPACES_INFO, -1, -1, -1, 0, 0,
+		       "no virtual disk: only the pool metadata was checked");
 	return c.exit;
 }

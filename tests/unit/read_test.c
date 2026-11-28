@@ -10,9 +10,11 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "build.h"
 #include "sspaces.h"
+#include "sspaces_core.h"
 #include "test.h"
 
 #define UNIT		(256ULL << 20)
@@ -292,6 +294,163 @@ static void test_simple(void)
 	sspaces_free(s);
 }
 
+/* Review S11: the table's argument count, and the kernel's limit */
+static void test_table_args(void)
+{
+	struct layout L = simple2();
+	struct ssc_space sp = { 0 };
+	struct sspaces_reader *r;
+	struct sspaces_err err;
+	struct sspaces_set *s;
+	int both[] = { 0, 1 };
+	char *table = NULL, *t;
+	u64 n = 0;
+
+	write_member(&L, 0, 5);
+	write_member(&L, 1, 5);
+	s = scan(2, both);
+	CHECK(!open_user(s, &r, &err));
+	if (r && !sspaces_table(r, &table, &err)) {
+		/* every word, "0 <sectors> sspaces" included */
+		for (t = strtok(table, " "); t; t = strtok(NULL, " "))
+			n++;
+		/* 10 fixed, 2 members, 1 + 4 x 6 extents, 3 counts/tails */
+		CHECK(n - 3 == 40);
+	}
+	free(table);
+	sspaces_space_close(r);
+	sspaces_free(s);
+
+	sp.n_members = 2;	/* the same layout through the formula */
+	sp.n_ext = 4;
+	CHECK(ssc_table_args(&sp) == 40);
+	sp.n_members = 3;
+	sp.n_ext = 87000;
+	CHECK(ssc_table_args(&sp) <= SSC_TABLE_MAX_ARGS);
+	sp.n_ext = 88000;
+	CHECK(ssc_table_args(&sp) > SSC_TABLE_MAX_ARGS);
+}
+
+/*
+ * Review S4 (copies per column), S3 (a huge thin space validated without
+ * a loop per group) through the real ssc_validate()
+ */
+static void test_validate_copies(void)
+{
+	struct ssc_extent three[] = {
+		{ 0, 0, 0, 0, 0, 0 }, { 0, 0, 1, 1, 0, 0 },
+		{ 0, 0, 2, 1, 0, 0 }, { 0, 1, 0, 1, 0, 0 },
+	};
+	struct ssc_extent short_mirror[] = {
+		{ 0, 0, 0, 0, 0, 0 }, { 0, 0, 1, 1, 0, 0 },
+		{ 0, 1, 0, 1, 0, 0 },		/* column 1: copy 0 only */
+	};
+	struct ssc_extent midrepair[] = {
+		{ 0, 0, 0, 0, 0, 0 }, { 0, 0, 1, 1, 0, 0 },
+		{ 0, 0, 2, 0, 0, 0 }, { 0, 1, 0, 1, 0, 0 },
+		{ 0, 1, 1, 0, 0, 0 },
+	};
+	struct ssc_extent toomany[] = {
+		{ 0, 0, 0, 0, 0, 0 }, { 0, 0, 1, 1, 0, 0 },
+		{ 0, 0, 2, 0, 0, 0 }, { 0, 0, 3, 1, 0, 0 },
+		{ 0, 0, 4, 0, 0, 0 }, { 0, 1, 0, 1, 0, 0 },
+		{ 0, 1, 1, 0, 0, 0 },
+	};
+	struct ssc_extent gaps[] = {		/* F-MAP-012: after a repair */
+		{ 0, 0, 1, 0, 0, 0 }, { 0, 0, 2, 1, 0, 0 },
+		{ 0, 1, 0, 1, 0, 0 }, { 0, 1, 2, 0, 0, 0 },
+	};
+	struct ssc_space sp = {
+		.res = SSC_SIMPLE, .columns = 2, .redundancy = 0,
+		.copies = 1, .interleave = 1 << 18,
+		.group_bytes = 2ULL * (256 << 20), .size = 2ULL * (256 << 20),
+		.n_members = 2, .n_ext = 4, .ext = three,
+	};
+	struct timespec t0, t1;
+	char err[128];
+
+	CHECK(ssc_validate(&sp, err, sizeof(err)) == -EINVAL);
+
+	sp.res = SSC_MIRROR;
+	sp.copies = 2;
+	sp.redundancy = 1;
+	sp.n_ext = 3;
+	sp.ext = short_mirror;
+	CHECK(ssc_validate(&sp, err, sizeof(err)) == -EINVAL);
+	sp.n_ext = 4;
+	sp.ext = gaps;
+	CHECK(ssc_validate(&sp, err, sizeof(err)) == 0);
+	/* F-MAP-011, POOL-030: a repair caught halfway (3 of 2); 5 is too many */
+	sp.n_ext = 5;
+	sp.ext = midrepair;
+	CHECK(ssc_validate(&sp, err, sizeof(err)) == 0);
+	sp.n_ext = 7;
+	sp.ext = toomany;
+	CHECK(ssc_validate(&sp, err, sizeof(err)) == -EINVAL);
+
+	/* thin, 2^60 bytes, no extents: valid, and fast */
+	sp.res = SSC_SIMPLE;
+	sp.copies = 1;
+	sp.redundancy = 0;
+	sp.thin = 1;
+	sp.size = 1ULL << 60;
+	sp.n_ext = 0;
+	sp.ext = NULL;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	CHECK(ssc_validate(&sp, err, sizeof(err)) == 0);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	CHECK((t1.tv_sec - t0.tv_sec) * 1000000000L +
+	      (t1.tv_nsec - t0.tv_nsec) < 500000000L);
+}
+
+/*
+ * A repair caught halfway (F-MAP-011, POOL-030): a two-way mirror whose
+ * column lists three copies. All three are read and compared: equal
+ * copies read the reference; when the extra copy differs, that piece is
+ * an I/O error, never other data
+ */
+static void test_mirror_midrepair(void)
+{
+	struct layout L = {
+		.sp = { .id = 100, .guid = sg[0], .name = "space1", .kind = 2,
+			.size = UNIT, .col_extent = UNIT, .resiliency = 2,
+			.redundancy = 1, .copies = 2, .columns = 1,
+			.il_log2 = 18 },
+		.n_drives = 2, .n_ext = 3,
+		.e = { { 0, 0, 0, 0, 1 }, { 0, 0, 1, 1, 3 },
+		       { 0, 0, 2, 0, 3 } },
+	};
+	struct sspaces_reader *r;
+	struct sspaces_err err;
+	struct sspaces_set *s;
+	int both[] = { 0, 1 };
+	uint8_t x = 0x55, b[32];
+	int fd;
+
+	write_member(&L, 0, 5);
+	write_member(&L, 1, 5);
+	s = scan(2, both);
+	CHECK(!open_user(s, &r, &err));
+	if (r)
+		CHECK(!read_ref(r, 0, TEST_BYTES));
+	sspaces_space_close(r);
+	sspaces_free(s);
+
+	/* the extra copy (copy 2, member 0, unit 3) differs in one byte */
+	fd = open(path[0], O_RDWR);
+	CHECK(pwrite(fd, &x, 1, (off_t)(DATA_AREA + 3 * UNIT + IL + 9)) == 1);
+	close(fd);
+	s = scan(2, both);
+	CHECK(!open_user(s, &r, &err));
+	if (r) {
+		CHECK(!read_ref(r, 0, IL));
+		CHECK(sspaces_read(r, IL, b, 32, &err) == -EIO);
+		CHECK(!read_ref(r, 2 * IL, IL));
+	}
+	sspaces_space_close(r);
+	sspaces_free(s);
+}
+
 static void test_mirror(void)
 {
 	struct layout L = {
@@ -471,6 +630,8 @@ static void guid_le(uint8_t *d, const uint8_t *g)
  * log page caching line 0 (virtual row 0) in full with encoding @enc; the
  * line holds the reference data
  */
+static uint64_t cache_ck_seq = 3;	/* the checkpoint's own sequence */
+
 static void write_cache(int k, uint16_t enc)
 {
 	uint64_t line = (uint64_t)k * PIL;
@@ -497,7 +658,7 @@ static void write_cache(int k, uint16_t enc)
 	guid_le(c + 0x10008, sg[0]);
 	put_le(c + 0x10018, 1, 4);
 	put_le(c + 0x1001C, 0x50, 4);
-	put_le(c + 0x10028, 3, 8);
+	put_le(c + 0x10028, cache_ck_seq, 8);
 	put_le(c + 0x10038, 7, 8);
 	put_le(c + 0x10040, 0x50, 8);
 	/* log page 1: type 0, sequence 8, one entry for line 0 */
@@ -680,6 +841,17 @@ static void test_single_parity(void)
 
 	write_parity(3, 1, none, 3);
 	CHECK(read_parity(3, 7) == 0);
+	/*
+	 * F-MAP-008 (Q-013): log pages are replayed after the checkpoint's
+	 * own sequence (+0x28), not after its +0x38 (a page slot): with the
+	 * checkpoint at 10, the page of sequence 8 is older and not applied,
+	 * so row 0 reads the columns' older data
+	 */
+	cache_ck_seq = 10;
+	write_parity(3, 1, none, 3);
+	CHECK(read_parity(3, 7) != 0);
+	cache_ck_seq = 3;
+	write_parity(3, 1, none, 3);
 	for (i = 0; i < 3; i++)			/* any one missing: XOR */
 		CHECK(read_parity(3, 7 & ~(1U << i)) == 0);
 	CHECK(read_parity(3, 1) == -EIO);	/* two missing */
@@ -806,6 +978,29 @@ static void test_check(void)
 	stale_col = -1;
 }
 
+/*
+ * Review S2: sspaces-check on a thin space of 64 GiB with one group
+ * written reads the written group only, not 64 GiB of zeros row by row
+ */
+static void test_check_thin(void)
+{
+	struct layout L = simple2();
+	struct timespec t0, t1;
+	struct found x;
+	int rc;
+
+	L.sp.thin = 1;
+	L.sp.size = 1ULL << 42;
+	L.n_ext = 2;
+	write_member(&L, 0, 5);
+	write_member(&L, 1, 5);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	rc = check_members(2, 3, 1, &x);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	CHECK(rc == 0 && x.n[SSPACES_ERROR] == 0);
+	CHECK(t1.tv_sec - t0.tv_sec < 2);
+}
+
 static void test_journal(void)
 {
 	static const uint8_t none[1];
@@ -842,12 +1037,16 @@ int main(void)
 	for (i = 0; i < 8; i++)
 		snprintf(path[i], sizeof(path[i]), "%s/m%d.img", dir, i);
 	RUN(test_simple);
+	RUN(test_table_args);
+	RUN(test_validate_copies);
 	RUN(test_mirror);
+	RUN(test_mirror_midrepair);
 	RUN(test_thin);
 	RUN(test_single_parity);
 	RUN(test_dual_parity);
 	RUN(test_journal);
 	RUN(test_check);
+	RUN(test_check_thin);
 	for (i = 0; i < 8; i++)
 		unlink(path[i]);
 	rmdir(dir);

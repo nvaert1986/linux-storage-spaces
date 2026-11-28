@@ -11,13 +11,17 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <getopt.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include "sspaces.h"
@@ -43,6 +47,7 @@
 #define REP_ERR_UNSUP		0x80000001U
 #define REP_ERR_INVALID		0x80000003U
 #define REP_ERR_UNKNOWN		0x80000006U
+#define REP_ERR_TOO_BIG		0x80000009U	/* NBD spec (review T1) */
 
 #define INFO_EXPORT		0
 #define INFO_BLOCK_SIZE		3
@@ -55,6 +60,8 @@
 #define CMD_WRITE		1
 #define CMD_DISC		2
 #define CMD_FLUSH		3
+#define CMD_TRIM		4
+#define CMD_WRITE_ZEROES	6
 
 #define NBD_EPERM		1
 #define NBD_EIO			5
@@ -222,7 +229,8 @@ static int handshake(int fd, const struct export *ex)
 					goto out;
 				len -= n;
 			}
-			if (opt_reply(fd, opt, REP_ERR_INVALID, NULL, 0))
+			/* an option too long to take (NBD spec; review L32) */
+			if (opt_reply(fd, opt, REP_ERR_TOO_BIG, NULL, 0))
 				goto out;
 			continue;
 		}
@@ -336,6 +344,12 @@ static void transmission(int fd, const struct export *ex)
 				break;
 			continue;
 		}
+		/* writing commands on a read-only export: EPERM (L32) */
+		if (type == CMD_TRIM || type == CMD_WRITE_ZEROES) {
+			if (simple_reply(fd, NBD_EPERM, cookie))
+				break;
+			continue;
+		}
 		if (type != CMD_READ) {
 			if (simple_reply(fd, NBD_EINVAL, cookie))
 				break;
@@ -349,7 +363,7 @@ static void transmission(int fd, const struct export *ex)
 		}
 		if (sspaces_read(ex->r, off, buf, len, &err)) {
 			fprintf(stderr, "sspaces-export: read at %llu: %s\n",
-				(unsigned long long)off, err.msg);
+				(unsigned long long)off, sspaces_text(err.msg));
 			if (simple_reply(fd, err.code == -ENOMEM ? NBD_ENOMEM :
 					 NBD_EIO, cookie))
 				break;
@@ -407,9 +421,21 @@ static int pick_space(const struct sspaces_set *s, const char *want,
 	return found == 1 ? 0 : found ? -2 : -1;
 }
 
+#define HANDSHAKE_SECS	10
+
+static void set_timeout(int fd, int secs)
+{
+	struct timeval tv = { .tv_sec = secs };
+
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 static int listen_on(const char *sock, int port, const char *bind_addr)
 {
 	int fd, one = 1;
+	mode_t mask;
+	bool bad;
 
 	if (sock) {
 		struct sockaddr_un a = { .sun_family = AF_UNIX };
@@ -420,8 +446,14 @@ static int listen_on(const char *sock, int port, const char *bind_addr)
 		}
 		strcpy(a.sun_path, sock);
 		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-		if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) ||
-		    listen(fd, 1)) {
+		/*
+		 * review S8: the socket is the whole space to whoever can
+		 * connect: owner only (umask 0077), whatever the caller's umask
+		 */
+		mask = umask(0077);
+		bad = fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a));
+		umask(mask);
+		if (bad || listen(fd, 8)) {
 			perror(sock);
 			if (fd >= 0)
 				close(fd);
@@ -443,7 +475,7 @@ static int listen_on(const char *sock, int port, const char *bind_addr)
 		    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one,
 			       sizeof(one)) ||
 		    bind(fd, (struct sockaddr *)&a, sizeof(a)) ||
-		    listen(fd, 1)) {
+		    listen(fd, 8)) {
 			perror("sspaces-export: listen");
 			if (fd >= 0)
 				close(fd);
@@ -455,6 +487,7 @@ static int listen_on(const char *sock, int port, const char *bind_addr)
 
 int main(int argc, char **argv)
 {
+	unsigned long v;
 	static const struct option opts[] = {
 		{ "socket", required_argument, NULL, 's' },
 		{ "port", required_argument, NULL, 'p' },
@@ -471,7 +504,7 @@ int main(int argc, char **argv)
 	struct sspaces_set *s;
 	struct export ex = { 0 };
 	unsigned int pool = 0, space = 0, i;
-	int port = 0, once = 0, c, lfd, rc = 1, copy = -1;
+	int port = 0, once = 0, served = 0, c, lfd, rc = 1, copy = -1;
 
 	while ((c = getopt_long(argc, argv, "h", opts, NULL)) != -1) {
 		switch (c) {
@@ -479,7 +512,11 @@ int main(int argc, char **argv)
 			sock = optarg;
 			break;
 		case 'p':
-			port = atoi(optarg);
+			if (sspaces_parse_uint(optarg, 65535, &v) || !v) {
+				print_usage(stderr);
+				return 2;
+			}
+			port = (int)v;
 			break;
 		case 'b':
 			bind_addr = optarg;
@@ -491,7 +528,10 @@ int main(int argc, char **argv)
 			once = 1;
 			break;
 		case 'c':
-			copy = atoi(optarg);
+			if (sspaces_parse_uint(optarg, INT_MAX, &v))
+				copy = -1;
+			else
+				copy = (int)v;
 			if (copy < 0) {
 				print_usage(stderr);
 				return 2;
@@ -516,11 +556,11 @@ int main(int argc, char **argv)
 	s = sspaces_scan((const char *const *)argv + optind,
 			 (unsigned int)(argc - optind), &err);
 	if (!s) {
-		fprintf(stderr, "sspaces-export: %s\n", err.msg);
+		fprintf(stderr, "sspaces-export: %s\n", sspaces_text(err.msg));
 		return 1;
 	}
 	for (i = 0; i < s->n_failed; i++)
-		fprintf(stderr, "sspaces-export: %s\n", s->failed[i].err.msg);
+		fprintf(stderr, "sspaces-export: %s\n", sspaces_text(s->failed[i].err.msg));
 	for (i = 0; i < s->n_pools; i++)
 		if (s->pools[i].error.code)
 			fprintf(stderr, "sspaces-export: %s\n",
@@ -538,7 +578,7 @@ int main(int argc, char **argv)
 		c = sspaces_space_open2(s, pool, space, &oo, &ex.r, &err);
 	}
 	if (c) {
-		fprintf(stderr, "sspaces-export: %s\n", err.msg);
+		fprintf(stderr, "sspaces-export: %s\n", sspaces_text(err.msg));
 		goto out;
 	}
 	ex.size = sspaces_reader_size(ex.r);
@@ -548,23 +588,34 @@ int main(int argc, char **argv)
 	if (lfd < 0)
 		goto out;
 	fprintf(stderr, "sspaces-export: serving %s (%llu bytes) read-only on %s%s\n",
-		ex.name, (unsigned long long)ex.size, sock ? sock : bind_addr,
+		sspaces_text(ex.name), (unsigned long long)ex.size, sock ? sock : bind_addr,
 		sock ? "" : " (TCP)");
 	rc = 0;
 	do {
 		int cfd = accept(lfd, NULL, NULL);
 
 		if (cfd < 0) {
-			if (errno == EINTR)
+			/* a client that went away before accept (L29) */
+			if (errno == EINTR || errno == ECONNABORTED ||
+			    errno == EPROTO)
 				continue;
 			perror("sspaces-export: accept");
 			rc = 1;
 			break;
 		}
-		if (handshake(cfd, &ex))
+		/*
+		 * review S8: one client at a time, so a client that connects
+		 * and sends nothing must not hold the server: the handshake
+		 * has HANDSHAKE_SECS; a connected client may then be idle
+		 */
+		set_timeout(cfd, HANDSHAKE_SECS);
+		if (handshake(cfd, &ex)) {
+			set_timeout(cfd, 0);
 			transmission(cfd, &ex);
+			served = 1;
+		}
 		close(cfd);
-	} while (!once);
+	} while (!once || !served);	/* --once: a served client (L30) */
 	close(lfd);
 	if (sock)
 		unlink(sock);

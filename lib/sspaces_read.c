@@ -89,9 +89,10 @@ static int check_open(const struct sspaces_set *set,
 	unsigned int i;
 
 	if (s->health == SSPACES_FAILED)
-		return ss_fail(err, -EIO,
-			       "space %s: more drives missing than it tolerates",
-			       s->name);
+		return ss_fail(err, -EIO, "space %s: %s", s->name,
+			       ss_copies_ok_tree(p, s) ?
+			       "more drives missing than it tolerates" :
+			       "an extent group has fewer copies than the space, more than twice as many, or one twice (G1)");
 	if (s->resiliency == SSPACES_PARITY &&
 	    (s->interleave % 512 || s->columns - s->redundancy > 15))
 		return ss_fail(err, -EOPNOTSUPP,
@@ -212,6 +213,14 @@ static int open_overlay(struct sspaces_reader *r, unsigned int pool,
 	if (found < 0)
 		return ss_fail(err, -EOPNOTSUPP,
 			       "space %s: parity space without a journal or cache",
+			       r->s->name);
+	/*
+	 * review S9: the overlay is read with the simple and mirror placement;
+	 * a journal or cache with parity is outside the facts (F-DB-006)
+	 */
+	if (p->spaces[found].resiliency == SSPACES_PARITY)
+		return ss_fail(err, -EOPNOTSUPP,
+			       "space %s: its journal or cache has parity resiliency (not supported)",
 			       r->s->name);
 	ret = open_space(r->set, pool, (unsigned int)found, flags, true, -1,
 			 &r->aux, err);
@@ -765,16 +774,31 @@ static void __printf(2, 3) put(struct sbuf *b, const char *fmt, ...)
  *	the members are named by the paths they were given as
  * @err: error
  *
- * Return: 0 or -ENOMEM.
+ * Return: 0, -E2BIG (more arguments than one table line can hold), or
+ * -ENOMEM.
  */
 int sspaces_table(const struct sspaces_reader *r, char **out,
 		  struct sspaces_err *err)
 {
 	const struct ssc_space *sp = &r->core;
 	struct sbuf b = { 0 };
+	u64 args;
 	u32 i, j;
 
 	*out = NULL;
+	/*
+	 * Device-mapper splits the table line into an argv grown by doubling
+	 * kmalloc_array() (dm_split_args()), which stops at KMALLOC_MAX_SIZE:
+	 * 524,288 arguments, about 87,000 extents. A larger space gets a clear
+	 * refusal here instead of the kernel's ENOMEM (review S11); the nbd
+	 * export has no such limit.
+	 */
+	args = ssc_table_args(sp);
+	if (args > SSC_TABLE_MAX_ARGS)
+		return ss_fail(err, -E2BIG,
+			       "the space needs %llu table arguments (%u extents); the kernel takes at most %u in one table: read it with sspaces-export instead",
+			       (unsigned long long)args, sp->n_ext,
+			       SSC_TABLE_MAX_ARGS);
 	put(&b, "0 %llu sspaces %u %u %u %u %u %llu %llu %llu %u %u",
 	    (unsigned long long)(sp->size / 512), SSC_TABLE_VERSION, sp->res,
 	    sp->columns, sp->redundancy, sp->copies,

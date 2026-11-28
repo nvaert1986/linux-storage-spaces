@@ -7,6 +7,7 @@
  * degraded state found; 8 something could not be checked; 16 usage.
  */
 #include <getopt.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,7 +68,7 @@ static void on_finding(const struct sspaces_finding *f, void *ctx)
 		printf("}\n");
 		return;
 	}
-	printf("%-9s %s", sev_name[f->severity], f->msg);
+	printf("%-9s %s", sev_name[f->severity], sspaces_text(f->msg));
 	if (f->len)
 		printf(" [bytes %llu to %llu of the space]",
 		       (unsigned long long)f->off,
@@ -90,6 +91,7 @@ static void print_usage(FILE *f)
 
 int main(int argc, char **argv)
 {
+	unsigned long v;
 	static const struct option opts[] = {
 		{ "json", no_argument, NULL, 'j' },
 		{ "sample", required_argument, NULL, 'n' },
@@ -110,11 +112,11 @@ int main(int argc, char **argv)
 			o.json = 1;
 			break;
 		case 'n':
-			co.sample = (unsigned int)strtoul(optarg, NULL, 10);
-			if (!co.sample) {
+			if (sspaces_parse_uint(optarg, UINT_MAX, &v) || !v) {
 				print_usage(stderr);
 				return 16;
 			}
+			co.sample = (unsigned int)v;
 			break;
 		case 's':
 			co.space = optarg;
@@ -138,7 +140,7 @@ int main(int argc, char **argv)
 	s = sspaces_scan((const char *const *)argv + optind,
 			 (unsigned int)(argc - optind), &err);
 	if (!s) {
-		fprintf(stderr, "sspaces-check: %s\n", err.msg);
+		fprintf(stderr, "sspaces-check: %s\n", sspaces_text(err.msg));
 		return 8;
 	}
 	o.set = s;

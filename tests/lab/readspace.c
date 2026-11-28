@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include <unistd.h>
 #include "sspaces.h"
@@ -74,6 +75,21 @@ static int all_zero(const unsigned char *p, size_t n)
 	return 1;
 }
 
+static int write_all(int fd, const unsigned char *b, size_t n)
+{
+	while (n) {
+		ssize_t w = write(fd, b, n);
+
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			return -1;
+		b += w;
+		n -= (size_t)w;
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	struct sspaces_reader *r = NULL;
@@ -82,7 +98,7 @@ int main(int argc, char **argv)
 	unsigned char *buf;
 	unsigned int i, spi = 0, found = 0;
 	unsigned long long off, size;
-	int fd, rc = 1;
+	int fd, rc = 1, tty;
 
 	int via = argc > 1 && !strcmp(argv[1], "--via-table");
 	struct ssc_space sp = { 0 };
@@ -144,7 +160,9 @@ int main(int argc, char **argv)
 		free(line);
 	}
 	buf = malloc(CHUNK);
-	fd = open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	/* "-": the whole space in order to stdout (for sha256sum) */
+	tty = !strcmp(argv[1], "-");
+	fd = tty ? 1 : open(argv[1], O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (!buf || fd < 0) {
 		perror(argv[1]);
 		free(buf);
@@ -168,15 +186,17 @@ int main(int argc, char **argv)
 				err.msg);
 			break;
 		}
-		if (!all_zero(buf, n) &&
+		if (tty ? write_all(fd, buf, n) :
+		    !all_zero(buf, n) &&
 		    pwrite(fd, buf, n, (off_t)off) != (ssize_t)n) {
 			perror(argv[1]);
 			break;
 		}
 	}
-	if (off >= size && ftruncate(fd, (off_t)size) == 0)
+	if (off >= size && (tty || ftruncate(fd, (off_t)size) == 0))
 		rc = 0;
-	close(fd);
+	if (!tty)
+		close(fd);
 	free(buf);
 out:
 	if (via && sp.ext)

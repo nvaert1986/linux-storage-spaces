@@ -433,7 +433,7 @@ static int apply_entries(const u8 *buf, u64 len, u64 count, u32 nlines,
 
 	for (i = 0; i < count; i++) {
 		u64 voff;
-		u32 line, j;
+		u32 line, j, k;
 		u16 enc, blen;
 		u64 elen;
 		u32 *runs, nruns;
@@ -447,7 +447,12 @@ static int apply_entries(const u8 *buf, u64 len, u64 count, u32 nlines,
 		elen = ((u64)blen + 0x17) & ~7ULL;
 		if (off + 16 + blen > len || elen > len - off)
 			return -EINVAL;
-		if (voff > vsize || line_size > vsize - voff)
+		/*
+		 * the line may end past the space (its last, partial row:
+		 * review L22), as long as no cached sector does (below)
+		 */
+		/* a line starts at a multiple of the line size (Q-013 a) */
+		if (voff >= vsize || voff % line_size)
 			return -EINVAL;
 		/* a later entry for the same line offset replaces it */
 		for (j = 0; j < *nmap; j++)
@@ -463,10 +468,24 @@ static int apply_entries(const u8 *buf, u64 len, u64 count, u32 nlines,
 		}
 		if (line >= nlines)
 			return -EINVAL;
+		/*
+		 * a line number is reused only after a drop entry for its
+		 * previous offset (F-MAP-008, Q-013 b): still held by another
+		 * offset, the cache is damaged
+		 */
+		for (k = 0; k < *nmap; k++)
+			if ((*map)[k].line == line && (*map)[k].voff != voff)
+				return -EINVAL;
 		ret = bitmap_runs(enc, buf + off + 16, blen, nsect, &runs,
 				  &nruns);
 		if (ret)
 			return ret;
+		for (k = 0; k < nruns; k++)
+			if (((u64)runs[2 * k] + runs[2 * k + 1]) * SECTOR >
+			    vsize - voff) {
+				free(runs);
+				return -EINVAL;
+			}
 		if (j == *nmap) {
 			struct line_map *m;
 
@@ -588,7 +607,12 @@ int ss_cache_load(struct sspaces_reader *cr, const struct sspaces_space *s,
 	ret = sspaces_read(cr, mapoff + (u64)best * mapsize, buf, mapsize, err);
 	if (ret)
 		goto out;
-	ck_last = get_le64(buf + 0x38);
+	/*
+	 * replay the log pages after the checkpoint's own sequence: +0x38 is
+	 * a log page slot, not the last sequence it includes (F-MAP-008,
+	 * Q-013; checkpoints and log pages share one counter)
+	 */
+	ck_last = best_seq;
 	{
 		u64 eoff = get_le64(buf + 0x40);
 		u32 elen = get_le32(buf + 0x48), ecount = get_le32(buf + 0x4C);

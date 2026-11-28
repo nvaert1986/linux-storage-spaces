@@ -68,15 +68,18 @@ static void json_guid(const unsigned char *g)
 
 static void print_records(const struct sspaces_pool *p)
 {
-	unsigned int counts[8][256] = { { 0 } };
+	/* every type on its own (review L33: 8 and up were counted as 0) */
+	static unsigned int counts[256][256];
 	unsigned int i, t, v;
+
+	memset(counts, 0, sizeof(counts));
 
 	for (i = 0; i < p->n_records; i++) {
 		const struct sspaces_record *r = &p->records[i];
 
-		counts[r->type < 8 ? r->type : 0][r->version]++;
+		counts[r->type][r->version]++;
 	}
-	for (t = 0; t < 8; t++)
+	for (t = 0; t < 256; t++)
 		for (v = 0; v < 256; v++)
 			if (counts[t][v])
 				printf("  records: type %u version %u: %u\n",
@@ -90,7 +93,7 @@ static void text_pool(const struct sspaces_pool *p, int all, int records)
 
 	sspaces_guid_str(p->guid, g);
 	printf("pool %s %s: version %u, sectors %llu/%llu, database sequence %llu, %s\n",
-	       p->name, g, p->version,
+	       sspaces_text(p->name), g, p->version,
 	       (unsigned long long)p->logical_sector,
 	       (unsigned long long)p->physical_sector,
 	       (unsigned long long)p->seq, health_name[p->health]);
@@ -98,8 +101,9 @@ static void text_pool(const struct sspaces_pool *p, int all, int records)
 		const struct sspaces_drive *d = &p->drives[i];
 
 		sspaces_guid_str(d->guid, g);
-		printf("  drive %s %s (%s, %s, %llu bytes): ", d->name, g,
-		       d->model, d->serial, (unsigned long long)d->size);
+		printf("  drive %s %s (%s, %s, %llu bytes): ", sspaces_text(d->name), g,
+		       sspaces_text(d->model), sspaces_text(d->serial),
+		       (unsigned long long)d->size);
 		if (d->member < 0)
 			printf("missing\n");
 		else if (p->members[d->member].stale)
@@ -118,7 +122,7 @@ static void text_pool(const struct sspaces_pool *p, int all, int records)
 		if (s->kind != 2 && !all)
 			continue;
 		sspaces_guid_str(s->guid, g);
-		printf("  space %s %s: %s", s->name, g, res_str(s->resiliency));
+		printf("  space %s %s: %s", sspaces_text(s->name), g, res_str(s->resiliency));
 		if (s->resiliency == SSPACES_MIRROR)
 			printf(" %u-way", s->copies);
 		else if (s->resiliency == SSPACES_PARITY)
@@ -129,7 +133,7 @@ static void text_pool(const struct sspaces_pool *p, int all, int records)
 		       s->thin ? "thin" : "fixed", health_name[s->health]);
 		if (s->kind != 2)
 			printf(", internal kind %u of %s", s->kind,
-			       s->parent >= 0 ? p->spaces[s->parent].name : "-");
+			       s->parent >= 0 ? sspaces_text(p->spaces[s->parent].name) : "-");
 		printf("\n");
 	}
 	if (records)
@@ -291,11 +295,11 @@ int main(int argc, char **argv)
 	s = sspaces_scan((const char *const *)argv + optind,
 			 (unsigned int)(argc - optind), &err);
 	if (!s) {
-		fprintf(stderr, "sspaces-info: %s\n", err.msg);
+		fprintf(stderr, "sspaces-info: %s\n", sspaces_text(err.msg));
 		return 1;
 	}
 	for (i = 0; i < s->n_failed; i++) {
-		fprintf(stderr, "sspaces-info: %s\n", s->failed[i].err.msg);
+		fprintf(stderr, "sspaces-info: %s\n", sspaces_text(s->failed[i].err.msg));
 		rc = 1;
 	}
 	if (json)
@@ -307,10 +311,21 @@ int main(int argc, char **argv)
 			if (p->members[j].db_err.code)
 				fprintf(stderr,
 					"sspaces-info: warning: database copy left out: %s\n",
-					p->members[j].db_err.msg);
+					sspaces_text(p->members[j].db_err.msg));
 		if (p->error.code) {
-			fprintf(stderr, "sspaces-info: %s\n", p->error.msg);
+			fprintf(stderr, "sspaces-info: %s\n",
+				sspaces_text(p->error.msg));
 			rc = 1;
+			/* in JSON too, not only on stderr (review L14) */
+			if (json) {
+				char g[SSPACES_GUID_STRLEN];
+
+				sspaces_guid_str(p->guid, g);
+				printf("%s{\"UniqueId\":\"%s\",\"Refused\":", first ? "" : ",", g);
+				json_str(p->error.msg);
+				printf("}");
+				first = 0;
+			}
 			continue;
 		}
 		if (json) {

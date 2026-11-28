@@ -11,7 +11,7 @@
 # A member that disappears while mapped (its reads fail): the space still
 # reads in full from copies or parity, or a simple space fails with EIO.
 #
-# Usage: tests/lab/itest-kernel.sh BUILD_DIR KERNEL_BUILD [POOL...|unplug]
+# Usage: tests/lab/itest-kernel.sh BUILD_DIR KERNEL_BUILD [POOL...|unplug|4kn]
 #   KERNEL_BUILD  tests/kernel/build-kernel.sh's output folder
 # Takes the VM lock shared (QEMU beside QEMU, never beside VirtualBox).
 set -u
@@ -52,7 +52,15 @@ vm() {	# name mode disks...  (mode: -, unplugK or unplugK:eio)
 	esac
 	cases="$name $want"
 	for d in "$@"; do
-		args+=(-drive "file=$d,format=raw,if=virtio,readonly=on")
+		# review S10: members with 4096-byte logical blocks (all of
+		# them, or the first only: a mixed pool); the pool's own GPT
+		# is found at 512 either way
+		if [[ $name = *-4kn || ($name = *-mixed && $i = 0) ]]; then
+			args+=(-drive "file=$d,format=raw,if=none,id=d$i,readonly=on"
+			       -device "virtio-blk-pci,drive=d$i,logical_block_size=4096,physical_block_size=4096")
+		else
+			args+=(-drive "file=$d,format=raw,if=virtio,readonly=on")
+		fi
 		cases+=" /dev/vd$(printf "\\x$(printf %x $((97 + i)))")"
 		i=$((i + 1))
 	done
@@ -95,7 +103,9 @@ vm() {	# name mode disks...  (mode: -, unplugK or unplugK:eio)
 pools=("$@")
 unplug=1
 [ ${#pools[@]} -eq 0 ] && pools=("$dir"/pool[0-9][0-9][0-9])
-[ "${pools[0]}" = unplug ] && pools=() && unplug=2
+[ "${pools[0]:-}" = unplug ] && pools=() && unplug=2
+fourk=1
+[ "${pools[0]:-}" = 4kn ] && pools=() && fourk=2 && unplug=0
 for p in "${pools[@]}"; do
 	[ -d "$p" ] || p=$dir/$p
 	n=${p##*/}
@@ -111,6 +121,15 @@ if [ $# -eq 0 ] || [ "$unplug" = 2 ]; then
 	vm pool002-unplug unplug0 "$dir"/pool002/disk*.raw
 	vm pool004-unplug unplug1 "$dir"/pool004/disk*.raw
 	vm pool005-unplug unplug2 "$dir"/pool005/disk*.raw
+fi
+# review S10: 4Kn members, and a mixed 512 plus 4Kn pool: with a full
+# run, or with "4kn" as the only pool argument
+if [ $# -eq 0 ] || [ "$fourk" = 2 ]; then
+	for p in pool001 pool002 pool004 pool005; do
+		vm "$p-4kn" - "$dir/$p"/disk*.raw
+	done
+	vm pool002-mixed - "$dir"/pool002/disk*.raw
+	vm pool004-mixed - "$dir"/pool004/disk*.raw
 fi
 echo "itest-kernel: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

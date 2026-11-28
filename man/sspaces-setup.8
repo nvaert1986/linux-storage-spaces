@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH SSPACES-SETUP 8 2026-11-26 "linux-storage-spaces 1.0.0" "System Administration"
+.TH SSPACES-SETUP 8 2026-11-27 "linux-storage-spaces 1.0.1" "System Administration"
 .SH NAME
 sspaces-setup \- set up a Storage Spaces virtual disk as a read-only device-mapper device
 .SH SYNOPSIS
@@ -47,6 +47,11 @@ The device is created through the device-mapper ioctls on
 directly; the
 .B dm-sspaces
 module must be loaded. Root is needed.
+.PP
+One device-mapper table holds at most 524,280 arguments, about 87,000
+extents: a larger space is refused with a message, and is read with
+.BR sspaces-export (8)
+instead.
 .SH OPTIONS
 .TP
 .BI \-\-name " NAME"

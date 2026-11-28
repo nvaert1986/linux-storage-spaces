@@ -292,6 +292,7 @@ struct sspaces_reader *ss_reader_mem(const u8 *buf, u64 len);
  */
 struct ss_stale {
 	bool used;
+	bool failed;	/* the column records could not be loaded (L3) */
 	u32 n;
 	struct { u64 vunit; u32 column; u32 copy; } *e;
 };
@@ -301,8 +302,13 @@ int ss_stale_load(const struct sspaces_set *set,
 		  struct ss_stale *st, struct sspaces_err *err);
 int ss_stale_load2(const struct sspaces_set *set,
 		   const struct sspaces_pool *p, const struct sspaces_space *s,
-		   struct ss_stale *st, u8 *old, struct sspaces_err *err);
+		   struct ss_stale *st, u8 *old, int k1,
+		   struct sspaces_err *err);
+int ss_find_kind1(const struct sspaces_pool *p);
 bool ss_stale_has(const struct ss_stale *st, const struct sspaces_extent *e);
+bool ss_copies_ok(const struct sspaces_space *s);
+bool ss_copies_ok_tree(const struct sspaces_pool *p,
+		       const struct sspaces_space *s);
 void ss_space_health(const struct sspaces_pool *p, struct sspaces_space *s,
 		     const struct ss_stale *st);
 void ss_needed_health(struct sspaces_pool *p);

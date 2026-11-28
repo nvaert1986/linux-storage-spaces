@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/klog.h>
 #include <sys/mount.h>
 #include <linux/dm-ioctl.h>
 #include <sys/reboot.h>
@@ -175,14 +176,25 @@ static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 static void say(const char *fmt, ...)
 {
+	char buf[1024];
 	va_list ap;
+	int n;
 
+	/*
+	 * one write per line: kernel messages printed while the line was
+	 * written in pieces split it, and the harness missed "done" (7.3.5
+	 * under load, 1.0.1 gate)
+	 */
 	va_start(ap, fmt);
-	printf("SSPACES-TEST: ");
-	vprintf(fmt, ap);
-	printf("\n");
+	n = snprintf(buf, sizeof(buf), "SSPACES-TEST: ");
+	n += vsnprintf(buf + n, sizeof(buf) - (size_t)n - 1, fmt, ap);
 	va_end(ap);
+	if (n > (int)sizeof(buf) - 2)
+		n = (int)sizeof(buf) - 2;
+	buf[n++] = '\n';
 	fflush(stdout);
+	if (write(1, buf, (size_t)n) < 0)
+		return;
 }
 
 /* --- device-mapper ioctls, for the member that "disappears" --- */
@@ -426,6 +438,57 @@ remove:
 		dm_remove("gone");
 }
 
+/*
+ * Review S1: a table the parser refuses (version 2) must fail, and the
+ * kernel log must carry the parser's own message, intact: device-mapper
+ * prints ti->error after the constructor has freed its context (on the
+ * KASAN kernel the old code is a use-after-free report)
+ */
+static void bad_table_message(void)
+{
+	char buf[8192];
+	ssize_t n;
+	int fd, found = 0;
+
+	if (!dm_table("bad", 1, 8, "sspaces", "2 1")) {
+		say("FAIL s1-message: a version 2 table was loaded");
+		return;
+	}
+	fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	while (fd >= 0 && (n = read(fd, buf, sizeof(buf) - 1)) > 0) {
+		buf[n] = 0;
+		if (strstr(buf, "sspaces: table version"))
+			found = 1;
+	}
+	if (fd >= 0)
+		close(fd);
+	if (found)
+		say("ok s1-message");
+	else
+		say("FAIL s1-message: the parser's message is not in the log");
+}
+
+/*
+ * Review L13: sspaces-setup --remove removes only sspaces devices: a
+ * "linear" device of another name stays (removed here afterwards)
+ */
+static void remove_not_ours(void)
+{
+	char dev[64];
+
+	if (dm_table("notours", 1, 8, "linear", "/dev/vda 0")) {
+		say("FAIL l13-remove: no linear device to test with");
+		return;
+	}
+	if (!remove_dev("notours"))
+		say("FAIL l13-remove: a linear device was removed");
+	else if (dm_path("notours", dev, sizeof(dev)))
+		say("FAIL l13-remove: the linear device is gone");
+	else
+		say("ok l13-remove");
+	dm_remove("notours");
+}
+
 int main(void)
 {
 	char line[4096];
@@ -442,6 +505,8 @@ int main(void)
 	}
 	close(fd);
 	say("ok load");
+	bad_table_message();
+	remove_not_ours();
 	f = fopen("/cases.txt", "r");
 	while (f && fgets(line, sizeof(line), f))
 		if (line[0] != '#')
@@ -449,6 +514,14 @@ int main(void)
 	if (f)
 		fclose(f);
 end:
+	/*
+	 * only warnings and worse on the console from here (BUG, KASAN,
+	 * WARNING, Oops still): the power-off messages no longer split the
+	 * "done" line. Not earlier: the module's KUnit summary is an
+	 * informational line the harness needs, and on 7.3.5 it can still be
+	 * on its way after the load returns
+	 */
+	klogctl(8, NULL, 5);
 	say("done");
 	sync();
 	reboot(RB_POWER_OFF);
