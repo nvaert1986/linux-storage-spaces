@@ -3,7 +3,7 @@
 
 pkgbase=linux-storage-spaces
 pkgname=(linux-storage-spaces-tools linux-storage-spaces-dkms)
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 pkgdesc='Read Microsoft Storage Spaces pools on Linux, read-only'
 arch=('x86_64')
@@ -60,5 +60,7 @@ package_linux-storage-spaces-dkms() {
 	sed -i '/sspaces_core_kunit/d; /^ifeq (\$(CONFIG_KUNIT),y)/d; /^endif/d' \
 		"$dest/Kbuild"
 	install -m 0644 "$srcdir/dkms.conf" "$dest/dkms.conf"
+	# the module version follows pkgver (1.5.1/1.0.1 shipped a stale one)
+	sed -i "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"$pkgver\"/" "$dest/dkms.conf"
 	install -Dm 0644 COPYING "$pkgdir/usr/share/licenses/$pkgname/COPYING"
 }
