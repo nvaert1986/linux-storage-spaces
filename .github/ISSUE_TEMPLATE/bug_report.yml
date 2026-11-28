@@ -1,0 +1,74 @@
+name: Bug report
+description: "Something does not work, reads wrong data, or crashes"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Please do not attach disk images publicly and remove
+        anything private (names, serial numbers, file names) from outputs.
+        Security problems: please report them privately (Security tab), not here.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options: ["sspaces-info", "sspaces-check", "sspaces-setup / dm-sspaces (kernel target)", "sspaces-export (NBD)", "library (libsspaces)", "packaging (Arch, Gentoo, DKMS)", "documentation", "other"]
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes:
+      label: linux-storage-spaces version
+      description: "Output of `sspaces-info --version`"
+      placeholder: "sspaces-info (linux-storage-spaces) 1.2.3"
+    validations: {required: true}
+  - type: input
+    id: system
+    attributes:
+      label: Kernel and distribution
+      description: "Output of `uname -r`, and your distribution with its version"
+      placeholder: "6.18.64, Gentoo / Arch / Debian 13 ..."
+    validations: {required: true}
+  - type: textarea
+    id: source
+    attributes:
+      label: What is being read
+      description: "The pool: number of disks, the virtual disk layout (simple / mirror / parity, columns), the Windows version that created it, whether a disk is missing or was replaced, and the output of `sspaces-info DISK...` (remove serial numbers and names if you like)."
+      render: text
+    validations: {required: true}
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command(s)
+      description: "The command line you ran, exactly as typed"
+      render: shell
+    validations: {required: true}
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations: {required: true}
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead
+      description: "The complete output and error messages, not a summary. For the kernel module also `dmesg | tail -50`."
+      render: text
+    validations: {required: true}
+  - type: textarea
+    id: check
+    attributes:
+      label: Check output
+      description: "The output of `sspaces-check DISK...` (checks metadata, copies and parity)."
+      render: text
+  - type: dropdown
+    id: repro
+    attributes:
+      label: How often
+      options: ["Every time", "Sometimes", "Once"]
+    validations: {required: true}
+  - type: dropdown
+    id: image
+    attributes:
+      label: Could you share the image or disks privately if needed?
+      options: ["No", "Yes, privately", "Only a small test image I made"]
+    validations: {required: true}

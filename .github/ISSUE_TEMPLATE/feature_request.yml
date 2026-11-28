@@ -1,0 +1,15 @@
+name: Feature request
+description: Something this project should do (or do differently)
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to do?
+      description: The task you are trying to get done, and why the current tools do not do it
+    validations: {required: true}
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could it work?
+      description: Optional - a command line, an option, an output you have in mind
