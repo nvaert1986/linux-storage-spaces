@@ -276,6 +276,22 @@ int main(int argc, char **argv)
 		print_usage(stderr);
 		return 2;
 	}
+	/*
+	 * the table names the members by these paths and the kernel resolves
+	 * them in its own context: a relative path is made absolute (review
+	 * L27)
+	 */
+	for (i = (unsigned int)optind; i < (unsigned int)argc; i++) {
+		char cwd[PATH_MAX], *full;
+
+		if (argv[i][0] == '/' || !getcwd(cwd, sizeof(cwd)))
+			continue;
+		if (asprintf(&full, "%s/%s", cwd, argv[i]) < 0) {
+			fprintf(stderr, "sspaces-setup: out of memory\n");
+			return 1;
+		}
+		argv[i] = full;
+	}
 	for (i = (unsigned int)optind; !table_only && i < (unsigned int)argc;
 	     i++) {
 		struct stat st;

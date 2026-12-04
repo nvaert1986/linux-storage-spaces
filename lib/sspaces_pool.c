@@ -619,12 +619,16 @@ int ss_pool_build(struct sspaces_pool *p)
 
 	for (i = 0; i < p->n_records; i++)
 		n[p->records[i].type & 7]++;
-	if (n[SS_REC_POOL] != 1)
-		return refuse(p, -EINVAL, "not exactly one pool record",
-			      n[SS_REC_POOL]), 0;
-	if (n[SS_REC_COLUMN] || n[SS_REC_METADATA])
-		return refuse(p, -EOPNOTSUPP,
-			      "column or metadata records (never seen)", 0), 0;
+	if (n[SS_REC_POOL] != 1) {
+		refuse(p, -EINVAL, "not exactly one pool record",
+		       n[SS_REC_POOL]);
+		goto out;
+	}
+	if (n[SS_REC_COLUMN] || n[SS_REC_METADATA]) {
+		refuse(p, -EOPNOTSUPP, "column or metadata records (never seen)",
+		       0);
+		goto out;
+	}
 	p->drives = calloc(n[SS_REC_DRIVE] + 1, sizeof(*p->drives));
 	p->spaces = calloc(n[SS_REC_SPACE] + 1, sizeof(*p->spaces));
 	parents = calloc(n[SS_REC_SPACE] + 1, sizeof(*parents));
@@ -774,6 +778,8 @@ out:
 	if (p->error.code) {
 		/* a refused pool hands out nothing (sspaces.h) */
 		ss_pool_clear(p);
+		for (i = 0; i < p->n_members; i++)
+			p->members[i].drive = -1;
 		free(p->records);
 		free(p->rec_data);
 		p->records = NULL;

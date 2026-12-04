@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include "sspaces.h"
 #include "build.h"
 
 static void save(const char *path, const uint8_t *lead, size_t nlead,
@@ -139,6 +140,23 @@ int main(void)
 				 "fuzz/corpus/fuzz_overlay/seed-cache%d", e);
 			save(name, c, 1, c + 1, sizeof(c) - 1);
 		}
+		/*
+		 * a cache that never wrote a checkpoint (F-MAP-008, Q-015):
+		 * both map copies zero, the page as sequence 1 in slot 0
+		 */
+		bi_cache(c + 1, g, 8192, 3, 0x5A);
+		memset(c + 1 + 0x10000, 0, 0x50);
+		memcpy(c + 1 + 0x2000, c + 1 + 0x3000, 0x1000);
+		memset(c + 1 + 0x3000, 0, 0x1000);
+		c[1 + 0x2028] = 1;
+		{
+			uint32_t crc = sspaces_crc32(0, c + 1 + 0x2000, 0x1000);
+
+			for (e = 0; e < 4; e++)
+				c[1 + 0x2024 + e] = (uint8_t)(crc >> (8 * e));
+		}
+		save("fuzz/corpus/fuzz_overlay/seed-cache-fresh", c, 1, c + 1,
+		     sizeof(c) - 1);
 		guid_fill(lg, 77);
 		memset(piece, 0x3C, sizeof(piece));
 		j[0] = 1;

@@ -64,12 +64,14 @@ static inline u64 get_le64(const u8 *p)
 /**
  * struct ss_dev - a device or image, or a buffer (tests and fuzzing)
  * @path: name for messages
+ * @own: the copy of the path made by ss_dev_open() (@path points to it)
  * @fd: open file descriptor, or -1 for a buffer
  * @mem: the buffer, when @fd is -1
  * @size: size in bytes
  */
 struct ss_dev {
 	const char *path;
+	char *own;		/* the copy @path points to, if any */
 	int fd;
 	const u8 *mem;
 	u64 size;
@@ -284,17 +286,25 @@ int ss_cache_load(struct sspaces_reader *cr, const struct sspaces_space *s,
 void ss_overlay_free(struct ss_overlay *o);
 struct sspaces_reader *ss_reader_mem(const u8 *buf, u64 len);
 
+struct ss_stale_ext {
+	u64 vunit;
+	u32 column;
+	u32 copy;
+};
+
 /**
  * struct ss_stale - extents not in step (F-DB-012, F-MAP-014)
  * @used: the space's store was read (Server 2025 pools)
  * @n: number of extents
- * @e: group, column and copy of each
+ * @alloc: room in @e
+ * @e: group, column and copy of each, sorted
  */
 struct ss_stale {
 	bool used;
 	bool failed;	/* the column records could not be loaded (L3) */
 	u32 n;
-	struct { u64 vunit; u32 column; u32 copy; } *e;
+	u32 alloc;	/* room in @e */
+	struct ss_stale_ext *e;	/* sorted */
 };
 
 int ss_stale_load(const struct sspaces_set *set,

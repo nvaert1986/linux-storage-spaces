@@ -16,7 +16,7 @@
 #include <stdint.h>
 
 /* the release (the Makefile, the tools' --version and the packages read it) */
-#define SSPACES_VERSION		"1.0.1"
+#define SSPACES_VERSION		"1.0.2"
 
 #define SSPACES_GUID_LEN	16
 #define SSPACES_GUID_STRLEN	39	/* "{8-4-4-4-12}" and the NUL */

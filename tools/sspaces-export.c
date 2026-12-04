@@ -155,6 +155,9 @@ static int opt_reply(int fd, uint32_t opt, uint32_t type,
 	return len ? write_all(fd, data, len) : 0;
 }
 
+/* the protocol limit of an export name */
+#define NAME_MAX_LEN 4096
+
 /* an export name the client may ask for: "" or the space's name */
 static int name_ok(const struct export *ex, const unsigned char *n,
 		   uint32_t len)
@@ -260,15 +263,24 @@ static int handshake(int fd, const struct export *ex)
 			break;
 		}
 		if (opt == OPT_LIST) {
-			unsigned char item[4 + 256];
+			unsigned char item[4 + NAME_MAX_LEN];
 			uint32_t n = (uint32_t)strlen(ex->name);
 
-			if (n > 256)
-				n = 256;
-			put32(item, n);
-			memcpy(item + 4, ex->name, n);
-			if (opt_reply(fd, opt, REP_SERVER, item, 4 + n) ||
-			    opt_reply(fd, opt, REP_ACK, NULL, 0))
+			/*
+			 * the whole name, never cut (review L31: a cut name
+			 * cannot be selected), and only a name that NBD_OPT_GO
+			 * can carry: u32 length, the name, u16 request count
+			 * in one option of at most MAX_OPTION bytes (1.0.2
+			 * review); a longer one is not listed (the empty
+			 * name still selects it)
+			 */
+			if (n <= NAME_MAX_LEN && 6 + (uint64_t)n <= MAX_OPTION) {
+				put32(item, n);
+				memcpy(item + 4, ex->name, n);
+				if (opt_reply(fd, opt, REP_SERVER, item, 4 + n))
+					break;
+			}
+			if (opt_reply(fd, opt, REP_ACK, NULL, 0))
 				break;
 			continue;
 		}
@@ -431,6 +443,37 @@ static void set_timeout(int fd, int secs)
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+/*
+ * a Unix socket left behind by a killed server blocks the next start
+ * (review L14): remove it only when it is a socket and nobody listens on
+ * it (connect fails with ECONNREFUSED); a live socket or any other kind of
+ * file stays, and bind() then reports it. The probe does not block: a
+ * live server with a full backlog answers EAGAIN (or EINPROGRESS), which
+ * counts as live, as a connection does (1.0.2 review).
+ *
+ * A server that has bound the path but not yet called listen() also
+ * refuses, so a second export started in that instant on the same path
+ * removes the first one's socket name. Accepted: two exports on one path
+ * is a mistake of the caller, and the first keeps serving its open
+ * connections.
+ */
+static void drop_stale_socket(const struct sockaddr_un *a)
+{
+	struct stat st;
+	int fd;
+
+	if (lstat(a->sun_path, &st) || !S_ISSOCK(st.st_mode))
+		return;
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0)
+		return;
+	/* only "nobody listens" removes it; success or anything else keeps */
+	if (connect(fd, (const struct sockaddr *)a, sizeof(*a)) &&
+	    errno == ECONNREFUSED)
+		unlink(a->sun_path);
+	close(fd);
+}
+
 static int listen_on(const char *sock, int port, const char *bind_addr)
 {
 	int fd, one = 1;
@@ -445,6 +488,7 @@ static int listen_on(const char *sock, int port, const char *bind_addr)
 			return -1;
 		}
 		strcpy(a.sun_path, sock);
+		drop_stale_socket(&a);
 		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 		/*
 		 * review S8: the socket is the whole space to whoever can

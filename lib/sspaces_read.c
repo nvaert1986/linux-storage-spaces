@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "sspaces_int.h"
 #include "sspaces_core.h"
 
@@ -786,6 +787,18 @@ int sspaces_table(const struct sspaces_reader *r, char **out,
 	u32 i, j;
 
 	*out = NULL;
+	/*
+	 * the kernel splits the table at white space and takes a backslash
+	 * as an escape: a member path with either gives a table it rejects
+	 * or reads differently (review L27). Its isspace() is Latin-1 and
+	 * also takes byte 0xA0 as white space, which is inside UTF-8
+	 * characters such as U+00E0 (C3 A0): refused as well (1.0.2 review)
+	 */
+	for (i = 0; i < sp->n_members; i++)
+		if (strpbrk(r->p->members[i].path, " \t\n\r\v\f\\\xA0"))
+			return ss_fail(err, -EINVAL,
+				       "member path \"%s\" has white space or a backslash: the device-mapper table cannot name it",
+				       r->p->members[i].path);
 	/*
 	 * Device-mapper splits the table line into an argv grown by doubling
 	 * kmalloc_array() (dm_split_args()), which stops at KMALLOC_MAX_SIZE:

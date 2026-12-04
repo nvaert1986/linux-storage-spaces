@@ -1,3 +1,43 @@
+# linux-storage-spaces 1.0.2 release notes
+
+Release date: 2026-12-04. Release gate: passed (checks on db44a73, fuzzing
+on 7bd2779, which differs only in internal working notes; the later
+commits change only these notes and the packaging versions), with two
+exceptions the owner decided for this release: the kernel tests run on the 6.18.64
+module kernel only (no KASAN and no 7.3.5 kernel: the fixes are in the
+user-space parser and tools; the table the kernel target receives keeps
+its format, and the dm target is unchanged), and fuzzing runs
+`fuzz_overlay` for the full time while `fuzz_db`, `fuzz_rec` and
+`fuzz_table` run as 60-second smoke runs. Results: 36,308 unit checks,
+every lab suite (with the new power cut case), itest-kernel on the
+6.18.64 module, `fuzz_overlay` 244 million runs with no finding.
+tests/lab/compare-release.sh --data: all 128 outputs on the lab pools
+identical to 1.0.1.
+
+Fixed:
+- **A parity space refused after a power cut although Windows reads it.**
+  When the power went off before the write-back cache had ever written a
+  checkpoint, 1.0.1 called the cache damaged. Windows then starts from an
+  empty map and replays the cache's log from its first page; 1.0.2 does
+  the same, accepting only the state the format facts describe (pages in
+  order from the first slot, every page checksum valid, nothing after the
+  last page) and refusing anything else as before. Tested with a power cut
+  captured on Windows Server 2025: every file reads as Windows reads it
+  after its next boot.
+
+Robustness (from the 1.0.1 code review's remaining low findings):
+- The write-back cache's line map uses hash lookups instead of a linear
+  scan per entry (a crafted cache could keep the setup tools busy for a
+  long time) and sizes each entry by its bitmap.
+- A refused pool is left empty on every refusal path; device paths are
+  copied instead of borrowed from the caller; the stale-copy lookup is a
+  binary search; the CRC table is a constant (safe for threaded users).
+- `sspaces-export` removes a socket left behind by a killed export (only
+  when nothing listens on it) and lists export names in full.
+- `sspaces-setup` makes relative member paths absolute and refuses paths
+  with white space or a backslash before building the table, with a clear
+  message, instead of a table the kernel rejects.
+
 # linux-storage-spaces 1.0.1 release notes
 
 Release date: 2026-11-28. Release gate: passed on commit 5b4bf17

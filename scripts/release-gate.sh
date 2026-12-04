@@ -21,20 +21,27 @@
 # Options (before the part): --quick (60 s per harness, for a dry run; not
 # valid for a release), --utime SEC (default 3600), --workers N (default
 # 8), --ucpus LIST (default 12-19), --vmcpus LIST (the test VMs, default
-# 0-7). The module is never loaded on the host: the kernel tests run in
+# 0-7), --kernels LIST (the test kernels of checks, comma separated,
+# e.g. "6.18.64 module"; default all three), --quick-harness NAME (that
+# harness runs 60 s as a smoke run; repeatable). The last two exist for
+# release exceptions the owner decided (1.0.2: 6.18.64 module only;
+# fuzz_db, fuzz_rec, fuzz_table smoke runs); the reports name them.
+# The module is never loaded on the host: the kernel tests run in
 # QEMU under the lab's VM lock (shared).
 # Exit status: 0 the part passed, 1 it failed, 2 usage.
 set -uo pipefail
 opts=("$@")
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo" || exit 2
-quick=0 utime=3600 workers=8 ucpus=12-19
+quick=0 utime=3600 workers=8 ucpus=12-19 kernels='' qh=' '
 while [[ ${1:-} == --* ]]; do
 	case $1 in
 	--quick) quick=1 utime=60 ;;
 	--utime) utime=$2; shift ;;
 	--workers) workers=$2; shift ;;
 	--ucpus) ucpus=$2; shift ;;
+	--kernels) kernels=$2; shift ;;
+	--quick-harness) qh+="$2 "; shift ;;
 	--vmcpus) export SSPACES_VM_CPUS=$2; shift ;;
 	*) echo "release-gate: unknown option $1"; exit 2 ;;
 	esac
@@ -49,6 +56,9 @@ findmnt -n /mnt/vm >/dev/null && [[ -e /mnt/vm/.linux-refs-workvol ]] ||
 G=/mnt/vm/linux-storage-spaces/gate/$commit
 K=/mnt/vm/linux-storage-spaces/kernels/build
 KERNELS=("6.18.64 module" "6.18.64 kasan" "7.3.5 module")
+if [[ -n $kernels ]]; then
+	IFS=, read -r -a KERNELS <<<"$kernels"
+fi
 FUZZERS=(fuzz_db fuzz_rec fuzz_overlay fuzz_table)
 mkdir -p "$G"
 
@@ -89,6 +99,8 @@ begin() {	# begin PART: a fresh report
 		echo "Commit $commit$( ((dirty)) && echo " (with $dirty uncommitted changes: not valid for a release)"), started $(date '+%F %T')"
 		echo "Cores: test VMs on ${SSPACES_VM_CPUS:-0-7}, harnesses on $ucpus ($workers workers)"
 		((quick)) && echo "QUICK run: not valid for a release"
+		[[ -n $kernels ]] && echo "Owner exception: test kernels limited to: $kernels"
+		[[ $qh != " " ]] && echo "Owner exception: smoke runs (60 s) for:$qh"
 		echo
 	} >"$report"
 }
@@ -123,11 +135,11 @@ checks() {
 	finish checks
 }
 
-harness() {	# one harness for utime seconds on the E-cores
-	local h=$1 d=$G/fuzz/$1 corp=$repo/build/corpus/$1
+harness() {	# one harness for $2 seconds on the E-cores
+	local h=$1 t=$2 d=$G/fuzz/$1 corp=$repo/build/corpus/$1
 	mkdir -p "$d" "$corp"
 	(cd "$d" && nice -n 19 ionice -c3 taskset -c "$ucpus" \
-		"$repo/build/fuzz/$h" -max_total_time="$utime" \
+		"$repo/build/fuzz/$h" -max_total_time="$t" \
 		-jobs="$workers" -workers="$workers" -rss_limit_mb=4096 \
 		-print_final_stats=1 "$corp" "$repo/fuzz/corpus/$h" >run.log 2>&1)
 	if compgen -G "$d/crash-*" >/dev/null || compgen -G "$d/leak-*" >/dev/null ||
@@ -140,11 +152,13 @@ harness() {	# one harness for utime seconds on the E-cores
 }
 
 fuzz() {
-	local h
+	local h t
 	begin fuzz
 	step "build harnesses" make -s fuzz FUZZ_TIME=1
 	for h in "${FUZZERS[@]}"; do
-		step "$h ($utime s)" harness "$h"
+		t=$utime
+		[[ $qh == *" $h "* ]] && t=60
+		step "$h ($t s$([[ $t != "$utime" ]] && echo ", smoke run by owner exception"))" harness "$h" "$t"
 	done
 	finish fuzz
 }

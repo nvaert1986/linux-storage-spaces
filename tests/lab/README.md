@@ -26,5 +26,11 @@ out as below.
 | `itest-kernel.sh` | `make itest-kernel` | `dm-sspaces` in QEMU test VMs (kernels from `tests/kernel/build-kernel.sh`) |
 | `readspace.c` | | reads a space through the library (or a table) into a sparse image |
 
+`itest-read.sh` also runs a power cut case (`spc013`, folder from
+`SPC013_DIR`, default `$LAB_CACHE_DIR/spc013`): a parity space whose write-back cache had never written a
+checkpoint when the power was cut (`cut-disk<N>.raw`) must read, with every
+file equal to the manifest and to what the members after Windows' next boot
+(`disk<N>.raw`) give. The case is skipped while the images are absent.
+
 Every script refuses to write to the pool images: they are opened
 read-only, and the damage tests work on copies.

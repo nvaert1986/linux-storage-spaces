@@ -101,6 +101,20 @@ static bool listed(const struct ss_db *db, const u8 *guid, int *bad)
 	return found;
 }
 
+/* order of the stale extents: group, then column, then copy */
+static int stale_cmp(const void *a, const void *b)
+{
+	const struct ss_stale_ext *x = a, *y = b;
+
+	if (x->vunit != y->vunit)
+		return x->vunit < y->vunit ? -1 : 1;
+	if (x->column != y->column)
+		return x->column < y->column ? -1 : 1;
+	if (x->copy != y->copy)
+		return x->copy < y->copy ? -1 : 1;
+	return 0;
+}
+
 /**
  * ss_stale_load() - the extents of a space that are not in step
  * @set: the scan result (its devices)
@@ -279,17 +293,25 @@ int ss_stale_load2(const struct sspaces_set *set,
 				      s->name);
 			goto out;
 		}
-		ne = realloc(st->e, (st->n + 1) * sizeof(*st->e));
-		if (!ne) {
-			ret = ss_fail(err, -ENOMEM, "out of memory");
-			goto out;
+		if (st->n == st->alloc) {
+			u32 na = st->alloc ? st->alloc * 2 : 16;
+
+			ne = realloc(st->e, (size_t)na * sizeof(*st->e));
+			if (!ne) {
+				ret = ss_fail(err, -ENOMEM, "out of memory");
+				goto out;
+			}
+			st->e = ne;
+			st->alloc = na;
 		}
-		st->e = ne;
 		st->e[st->n].vunit = g / SSPACES_UNIT;
 		st->e[st->n].column = (u32)f.k[SS_K_COLUMN].v;
 		st->e[st->n].copy = (u32)f.k[SS_K_COPY].v;
 		st->n++;
 	}
+	/* sorted, for the binary search of ss_stale_has() */
+	if (st->n)
+		qsort(st->e, st->n, sizeof(*st->e), stale_cmp);
 	st->used = true;
 	for (i = 0; old && i < k1->n_extents; i++)
 		if (dbs[i].hdr_ok && dbs[i].seq < newest)
@@ -313,12 +335,20 @@ out:
  */
 bool ss_stale_has(const struct ss_stale *st, const struct sspaces_extent *e)
 {
-	u32 i;
+	u32 lo = 0, hi = st->n;
 
-	for (i = 0; i < st->n; i++)
-		if (st->e[i].vunit == e->vunit && st->e[i].column == e->column &&
-		    st->e[i].copy == e->copy)
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+		struct ss_stale_ext k = { e->vunit, e->column, e->copy };
+		int c = stale_cmp(&st->e[mid], &k);
+
+		if (!c)
 			return true;
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
 	return false;
 }
 

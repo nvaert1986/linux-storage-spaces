@@ -360,6 +360,39 @@ static void ext_id(struct body *b, uint8_t id)
 	CHECK(scan_err(3) == (code)); \
 } while (0)
 
+/* a refused pool is empty: no records, drives or spaces, no member's drive */
+static void refused_empty(void)
+{
+	struct sspaces_set *s = scan_members(3);
+	struct sspaces_pool *p = s && s->n_pools == 1 ? &s->pools[0] : NULL;
+	unsigned int i;
+
+	CHECK(p && p->error.code);
+	if (p) {
+		CHECK(!p->records && !p->n_records && !p->rec_data);
+		CHECK(!p->drives && !p->n_drives);
+		CHECK(!p->spaces && !p->n_spaces);
+		for (i = 0; i < p->n_members; i++)
+			CHECK(p->members[i].drive == -1);
+	}
+	sspaces_free(s);
+}
+
+static void test_refused_empty(void)
+{
+	pool_simple();
+	r_extent(100, 0, 0, 1, 0, 1);			/* overlap */
+	refused_empty();
+	pool_simple();
+	R.n -= 1;					/* column missing */
+	refused_empty();
+	pool_simple();
+	bb_pool16(&R.b[R.n], pool_g, "b");		/* a second pool record */
+	R.type[R.n] = 1;
+	R.ver[R.n++] = 16;
+	refused_empty();
+}
+
 static void test_refusals(void)
 {
 	struct sp17 s;
@@ -536,6 +569,7 @@ int main(void)
 	RUN(test_mirror_parity);
 	RUN(test_tier_thin);
 	RUN(test_refusals);
+	RUN(test_refused_empty);
 	RUN(test_members);
 	RUN(test_many_records);
 	TEST_DONE("pool_test");

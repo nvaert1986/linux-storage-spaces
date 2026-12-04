@@ -210,13 +210,23 @@ static void write_member(const struct layout *L, int i, uint64_t seq)
 
 static struct sspaces_set *scan(int n, const int *which)
 {
-	const char *p[8];
+	char *own[8] = { NULL };
+	const char *p[8] = { NULL };
+	struct sspaces_set *s;
 	struct sspaces_err err;
 	int i;
 
-	for (i = 0; i < n; i++)
-		p[i] = path[which[i]];
-	return sspaces_scan(p, (unsigned int)n, &err);
+	/* the set keeps its own copies: the caller's strings may go (L19) */
+	for (i = 0; i < n; i++) {
+		own[i] = strdup(path[which[i]]);
+		p[i] = own[i];
+	}
+	s = sspaces_scan(p, (unsigned int)n, &err);
+	for (i = 0; i < n; i++) {
+		memset(own[i], 'X', strlen(own[i]));
+		free(own[i]);
+	}
+	return s;
 }
 
 static int open_user(struct sspaces_set *s, struct sspaces_reader **r,
@@ -294,6 +304,39 @@ static void test_simple(void)
 	sspaces_free(s);
 }
 
+/*
+ * review L19: a device keeps its own copy of its path; after the caller's
+ * strings are overwritten and freed, an error still names the path.
+ * Member 1 is cut short after the scan: its copy of the space's store
+ * then reads end of file when the space is opened, and that error names
+ * the member's device.
+ */
+static void test_freed_paths(void)
+{
+	struct layout L = simple2();
+	struct sspaces_reader *r = NULL;
+	struct sspaces_err err;
+	struct sspaces_set *s;
+	char *q[2];
+	int i;
+
+	write_member(&L, 0, 5);
+	write_member(&L, 1, 5);
+	for (i = 0; i < 2; i++)
+		q[i] = strdup(path[i]);
+	s = sspaces_scan((const char *const *)q, 2, &err);
+	for (i = 0; i < 2; i++) {
+		memset(q[i], 'X', strlen(q[i]));
+		free(q[i]);
+	}
+	CHECK(s && s->n_pools == 1);
+	CHECK(truncate(path[1], (off_t)DATA_AREA) == 0);
+	CHECK(open_user(s, &r, &err) < 0);
+	CHECK(strstr(err.msg, "end of file") && strstr(err.msg, path[1]));
+	sspaces_space_close(r);
+	sspaces_free(s);
+}
+
 /* Review S11: the table's argument count, and the kernel's limit */
 static void test_table_args(void)
 {
@@ -320,6 +363,45 @@ static void test_table_args(void)
 	free(table);
 	sspaces_space_close(r);
 	sspaces_free(s);
+
+	/*
+	 * review L27: a member path with a space or a backslash: no table;
+	 * nor with byte 0xA0, white space to the kernel's isspace(), here
+	 * inside the UTF-8 "a with grave" (C3 A0). The paths given to the
+	 * scan are freed (overwritten first) before the table is asked for:
+	 * the refusal still names the path (the members' own copies)
+	 */
+	{
+		char link[320];
+		const char *const names[] = { " x", "x\\y", "x\ty",
+					      "x\xC3\xA0y" };
+		int k;
+
+		for (k = 0; k < 4; k++) {
+			char *q[2];
+
+			snprintf(link, sizeof(link), "%s%s", path[1], names[k]);
+			unlink(link);
+			CHECK(!symlink(path[1], link));
+			q[0] = strdup(path[0]);
+			q[1] = strdup(link);
+			s = sspaces_scan((const char *const *)q, 2, &err);
+			memset(q[0], 'X', strlen(q[0]));
+			memset(q[1], 'X', strlen(q[1]));
+			free(q[0]);
+			free(q[1]);
+			table = NULL;
+			CHECK(!open_user(s, &r, &err));
+			if (r) {
+				CHECK(sspaces_table(r, &table, &err) == -EINVAL);
+				CHECK(!table);
+				CHECK(strstr(err.msg, link));
+				sspaces_space_close(r);
+			}
+			sspaces_free(s);
+			unlink(link);
+		}
+	}
 
 	sp.n_members = 2;	/* the same layout through the formula */
 	sp.n_ext = 4;
@@ -692,6 +774,105 @@ static void write_cache(int k, uint16_t enc)
 }
 
 /*
+ * a write-back cache that has never written a checkpoint (F-MAP-008,
+ * Q-015): both map copies zero, log pages from sequence 1 in slots 0 on.
+ * Page 1 is of type 1 (a new state; its constant body is no line entry,
+ * so it fails as one: never applied); page 2 caches row 0 in line 5,
+ * page 3 drops it, page 4 caches row 0 in line 0 (the reference data;
+ * the columns hold older data), page 5 gives line 5 to row 1 (allowed
+ * only after the drop). Replayed in sequence order over an empty map,
+ * row 0 reads from line 0. FRESH_T1LATE adds a second type 1 page (not
+ * seen, but skipped wherever it is: F-MAP-008, "the log of a cache without
+ * a checkpoint" (3)); the other variants break one stated rule each.
+ */
+enum fresh_variant {
+	FRESH_NONE,
+	FRESH_OK,
+	FRESH_GAP,		/* page 3 missing: sequences 1, 2, 4, 5 */
+	FRESH_CRC,		/* one byte of page 5 changed, CRC kept */
+	FRESH_NOLOG,		/* zero map copies and no log page */
+	FRESH_FROM2,		/* the log starts at sequence 2 */
+	FRESH_MAPJUNK,		/* map copy 1 not zero (no checkpoint either) */
+	FRESH_TYPE,		/* page 1 has type 2 */
+	FRESH_T1LATE,		/* a type 1 page as sequence 6, slot 5: read */
+};
+
+static enum fresh_variant cache_fresh;
+
+static void fresh_page(uint8_t *p, uint64_t seq, uint32_t type,
+		       uint64_t voff, uint32_t cline, int n)
+{
+	memcpy(p, "SPSLOT", 6);
+	guid_le(p + 8, sg[0]);
+	put_le(p + 0x18, 1, 4);
+	put_le(p + 0x1C, 0x1000, 4);
+	put_le(p + 0x20, type, 4);
+	put_le(p + 0x28, seq, 8);
+	put_le(p + 0x30, (uint64_t)n, 8);
+	if (type == 1) {		/* the type 1 body: u32 8, u32 1 */
+		put_le(p + 0x38, 8, 4);
+		put_le(p + 0x3C, 1, 4);
+	} else if (n) {			/* one entry, every sector cached */
+		put_le(p + 0x38, voff, 8);
+		put_le(p + 0x40, cline, 4);
+		put_le(p + 0x44, 3, 2);
+	}
+	put_le(p + 0x24, sspaces_crc32(0, p, 0x1000), 4);
+}
+
+static void write_cache_fresh(int k, enum fresh_variant v)
+{
+	uint64_t line = (uint64_t)k * PIL, base = v == FRESH_FROM2;
+	uint8_t *c = calloc(1, 0x20000 + 16 * line);
+	uint64_t x;
+	int m;
+
+	memcpy(c, "SPCACHE", 8);
+	guid_le(c + 8, sg[0]);
+	put_le(c + 0x18, 1, 4);
+	put_le(c + 0x1C, 0x60, 4);
+	put_le(c + 0x28, 1, 8);
+	put_le(c + 0x30, 0x2000, 8);	/* log pages: 8 slots */
+	put_le(c + 0x38, 0x1000, 4);
+	put_le(c + 0x3C, 8, 4);
+	put_le(c + 0x40, 0x10000, 8);	/* map copies: both zero */
+	put_le(c + 0x48, 0x1000, 4);
+	put_le(c + 0x4C, 2, 4);
+	put_le(c + 0x50, 0x20000, 8);	/* line data */
+	put_le(c + 0x58, line, 4);
+	put_le(c + 0x5C, 16, 4);
+	if (v != FRESH_NOLOG) {
+		fresh_page(c + 0x2000, base + 1, v == FRESH_TYPE ? 2 : 1, 0, 0,
+			   1);
+		fresh_page(c + 0x3000, base + 2, 0, 0, 5, 1);
+		if (v != FRESH_GAP)
+			fresh_page(c + 0x4000, base + 3, 0, 0, 0xFFFFFFFF, 1);
+		fresh_page(c + 0x5000, base + 4, 0, 0, 0, 1);
+		fresh_page(c + 0x6000, base + 5, 0, line, 5, 1);
+		if (v == FRESH_T1LATE)
+			fresh_page(c + 0x7000, base + 6, 1, 0, 0, 1);
+	}
+	if (v == FRESH_CRC)
+		c[0x6000 + 0x800] ^= 1;
+	if (v == FRESH_MAPJUNK)
+		c[0x11000 + 0x100] = 1;
+	/* line 0: row 0's reference data; line 5: row 1's */
+	for (x = 0; x < line; x++) {
+		c[0x20000 + x] = ref(x);
+		c[0x20000 + 5 * line + x] = ref(line + x);
+	}
+	for (m = 0; m < 2; m++) {
+		int fd = open(path[m], O_RDWR);
+
+		CHECK(pwrite(fd, c, 0x20000 + 16 * line, (off_t)(DATA_AREA +
+			     CACHE_DUNIT * UNIT)) ==
+		      (ssize_t)(0x20000 + 16 * line));
+		close(fd);
+	}
+	free(c);
+}
+
+/*
  * a parity pool of @n members (one column each, group 0 only): row r has
  * data pieces D_j = ref((r k + j) PIL + x), P their XOR, Q = sum c_j D_j
  * symbol by symbol; logical piece i of row r is in column (k r + i) mod n
@@ -797,6 +978,8 @@ static void write_parity(int n, int m, const uint8_t *coef, uint16_t enc)
 	}
 	if (use_journal)
 		write_journal(k);
+	else if (cache_fresh)
+		write_cache_fresh(k, cache_fresh);
 	else
 		write_cache(k, enc);
 }
@@ -869,6 +1052,37 @@ static void test_single_parity(void)
 	CHECK(read_parity(3, 5) == 0);		/* the stale member not given */
 	CHECK(read_parity(3, 3) == -EIO);	/* stale column + one missing */
 	stale_col = -1;
+}
+
+/*
+ * F-MAP-008, Q-015: a cache without a checkpoint is an empty map plus the
+ * replay of every type 0 log page from sequence 1, not damage; a log that
+ * is not that (a gap, a bad page CRC, no log, another start, a map copy
+ * that is not zero, an unknown page type) is still refused
+ */
+static void test_cache_no_checkpoint(void)
+{
+	static const uint8_t none[1];
+	static const enum fresh_variant bad[] = {
+		FRESH_GAP, FRESH_CRC, FRESH_NOLOG, FRESH_FROM2, FRESH_MAPJUNK,
+		FRESH_TYPE, FRESH_NONE
+	};
+	unsigned int i;
+
+	cache_fresh = FRESH_OK;
+	write_parity(3, 1, none, 3);
+	CHECK(read_parity(3, 7) == 0);
+	for (i = 0; i < 3; i++)			/* any one missing: XOR */
+		CHECK(read_parity(3, 7 & ~(1U << i)) == 0);
+	cache_fresh = FRESH_T1LATE;
+	write_parity(3, 1, none, 3);
+	CHECK(read_parity(3, 7) == 0);
+	for (i = 0; bad[i] != FRESH_NONE; i++) {
+		cache_fresh = bad[i];
+		write_parity(3, 1, none, 3);
+		CHECK(read_parity(3, 7) == -EINVAL);
+	}
+	cache_fresh = FRESH_NONE;
 }
 
 static void test_dual_parity(void)
@@ -1037,12 +1251,14 @@ int main(void)
 	for (i = 0; i < 8; i++)
 		snprintf(path[i], sizeof(path[i]), "%s/m%d.img", dir, i);
 	RUN(test_simple);
+	RUN(test_freed_paths);
 	RUN(test_table_args);
 	RUN(test_validate_copies);
 	RUN(test_mirror);
 	RUN(test_mirror_midrepair);
 	RUN(test_thin);
 	RUN(test_single_parity);
+	RUN(test_cache_no_checkpoint);
 	RUN(test_dual_parity);
 	RUN(test_journal);
 	RUN(test_check);

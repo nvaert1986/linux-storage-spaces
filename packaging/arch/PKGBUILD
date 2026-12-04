@@ -3,7 +3,7 @@
 
 pkgbase=linux-storage-spaces
 pkgname=(linux-storage-spaces-tools linux-storage-spaces-dkms)
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 pkgdesc='Read Microsoft Storage Spaces pools on Linux, read-only'
 arch=('x86_64')

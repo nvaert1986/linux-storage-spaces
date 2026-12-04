@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -75,6 +77,13 @@ int ss_dev_open(struct ss_dev *d, const char *path, struct sspaces_err *err)
 		return ss_fail(err, -EINVAL,
 			       "%s: not a block device or a file", path);
 	}
+	/* our own copy: the caller's string need not outlive the set */
+	d->own = strdup(path);
+	if (!d->own) {
+		close(fd);
+		return ss_fail(err, -ENOMEM, "%s: out of memory", path);
+	}
+	d->path = d->own;
 	d->fd = fd;
 	d->size = size;
 	return 0;
@@ -147,4 +156,9 @@ void ss_dev_close(struct ss_dev *d)
 	if (d->fd >= 0)
 		close(d->fd);
 	d->fd = -1;
+	if (d->own) {
+		free(d->own);
+		d->own = NULL;
+		d->path = "";
+	}
 }

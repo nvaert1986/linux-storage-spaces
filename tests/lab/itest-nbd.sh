@@ -4,7 +4,8 @@
 # itest-nbd.sh - sspaces-export end to end (spec 002 T011): for one lab
 # pool per layout, the space is served over a Unix socket, copied in full
 # with qemu-img convert (rootless) and compared byte for byte with the
-# library's direct read; a write over nbd must be refused.
+# library's direct read; a write over nbd must be refused; NBD_OPT_LIST
+# (qemu-nbd --list) must list the space by a name that selects it.
 #
 # Usage: tests/lab/itest-nbd.sh BUILD_DIR [POOL...]
 set -u
@@ -51,8 +52,30 @@ for n in "${pools[@]}"; do
 		>"$work/qemu.err" 2>&1; then
 		echo "FAIL $n: a write was accepted"
 		fail=$((fail + 1))
+		kill "$pid" 2>/dev/null
+		wait "$pid" 2>/dev/null
+		continue
+	fi
+	kill "$pid" 2>/dev/null
+	wait "$pid" 2>/dev/null
+	# NBD_OPT_LIST: one export, its whole name, and that name selects it
+	rm -f "$sock"
+	"$b/sspaces-export" --socket "$sock" "$p"/disk*.raw 2>/dev/null &
+	pid=$!
+	for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$sock" ] && break; sleep 0.5; done
+	list=$(qemu-nbd --list -k "$sock" 2>&1)
+	name=$(sed -n "s/^ export: '\(.*\)'$/\1/p" <<<"$list")
+	size=$(stat -c %s "$work/direct.img")
+	if ! grep -q "^exports available: 1$" <<<"$list" || [ -z "$name" ]; then
+		echo "FAIL $n: NBD_OPT_LIST: $(head -2 <<<"$list")"
+		fail=$((fail + 1))
+	elif ! qemu-img info --image-opts \
+		"driver=nbd,path=$sock,export=$name" 2>&1 |
+	     grep -q "($size bytes)"; then
+		echo "FAIL $n: the listed name '$name' does not select the space"
+		fail=$((fail + 1))
 	else
-		echo "ok   $n: nbd copy equal to the direct read, write refused"
+		echo "ok   $n: nbd copy equal to the direct read, write refused, listed as '$name'"
 		pass=$((pass + 1))
 	fi
 	kill "$pid" 2>/dev/null

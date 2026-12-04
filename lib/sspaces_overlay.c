@@ -375,12 +375,29 @@ static int bitmap_runs(u16 enc, const u8 *bm, u16 blen, u32 nsect,
 		*nruns = 1;
 		return 0;
 	}
-	r = malloc((size_t)(nsect + 1) * 2 * sizeof(*r));
+	/* room for the runs the bitmap really holds, not for the worst case */
+	if (enc == 1) {
+		u32 cnt = 0;
+		bool prev = false;
+
+		if ((u64)blen * 8 < nsect)
+			return -EINVAL;
+		for (i = 0; i < nsect; i++) {
+			bool set = bm[i / 8] & (1 << (i % 8));
+
+			if (set && !prev)
+				cnt++;
+			prev = set;
+		}
+		r = malloc(((size_t)cnt + 1) * 2 * sizeof(*r));
+	} else if (enc == 2) {
+		r = malloc(((size_t)blen / 2 + 1) * 2 * sizeof(*r));
+	} else {
+		return -EINVAL;
+	}
 	if (!r)
 		return -ENOMEM;
 	if (enc == 1) {
-		if ((u64)blen * 8 < nsect)
-			goto bad;
 		for (i = 0; i < nsect; i++) {
 			bool set = bm[i / 8] & (1 << (i % 8));
 
@@ -423,20 +440,128 @@ bad:
 	return -EINVAL;
 }
 
+/*
+ * the line map: entries in a dense array, found by line offset (hash 0) and
+ * by line number (hash 1) through open-addressing tables of entry index + 1
+ */
+struct lmap {
+	struct line_map *e;
+	u32 n, alloc;
+	u32 *h[2];
+	u32 bits;
+};
+
+static u64 lm_key(const struct lmap *l, int w, u32 idx)
+{
+	return w ? l->e[idx].line : l->e[idx].voff;
+}
+
+static u32 lm_hash(u64 key, u32 bits)
+{
+	return (u32)((key * 0x9E3779B97F4A7C15ULL) >> (64 - bits));
+}
+
+/* the entry index with @key in table @w, or -1 */
+static int64_t lm_find(const struct lmap *l, int w, u64 key)
+{
+	u32 mask, p;
+
+	if (!l->bits)
+		return -1;
+	mask = (1U << l->bits) - 1;
+	for (p = lm_hash(key, l->bits); l->h[w][p]; p = (p + 1) & mask)
+		if (lm_key(l, w, l->h[w][p] - 1) == key)
+			return l->h[w][p] - 1;
+	return -1;
+}
+
+static void lm_hins(struct lmap *l, int w, u32 idx)
+{
+	u32 mask = (1U << l->bits) - 1;
+	u32 p = lm_hash(lm_key(l, w, idx), l->bits);
+
+	while (l->h[w][p])
+		p = (p + 1) & mask;
+	l->h[w][p] = idx + 1;
+}
+
+/* remove entry @idx from table @w (backward shift deletion) */
+static void lm_hdel(struct lmap *l, int w, u32 idx)
+{
+	u32 mask = (1U << l->bits) - 1;
+	u32 i = lm_hash(lm_key(l, w, idx), l->bits), j, k;
+
+	while (l->h[w][i] != idx + 1)
+		i = (i + 1) & mask;
+	for (;;) {
+		l->h[w][i] = 0;
+		j = i;
+		for (;;) {
+			j = (j + 1) & mask;
+			if (!l->h[w][j])
+				return;
+			k = lm_hash(lm_key(l, w, l->h[w][j] - 1), l->bits);
+			if (i <= j ? (i < k && k <= j) : (i < k || k <= j))
+				continue;
+			break;
+		}
+		l->h[w][i] = l->h[w][j];
+		i = j;
+	}
+}
+
+/* room for one more entry in the array and both tables */
+static int lm_reserve(struct lmap *l)
+{
+	u32 i, nb, *t0, *t1;
+
+	if (l->n == l->alloc) {
+		u32 na = l->alloc ? l->alloc * 2 : 16;
+		struct line_map *m = realloc(l->e, (size_t)na * sizeof(*m));
+
+		if (!m)
+			return -ENOMEM;
+		l->e = m;
+		l->alloc = na;
+	}
+	if (l->bits && (u64)(l->n + 1) * 2 <= (1ULL << l->bits))
+		return 0;
+	nb = l->bits ? l->bits + 1 : 5;
+	t0 = calloc((size_t)1 << nb, sizeof(*t0));
+	t1 = calloc((size_t)1 << nb, sizeof(*t1));
+	if (!t0 || !t1) {
+		free(t0);
+		free(t1);
+		return -ENOMEM;
+	}
+	free(l->h[0]);
+	free(l->h[1]);
+	l->h[0] = t0;
+	l->h[1] = t1;
+	l->bits = nb;
+	for (i = 0; i < l->n; i++) {
+		lm_hins(l, 0, i);
+		lm_hins(l, 1, i);
+	}
+	return 0;
+}
+
 /* apply the line entries of @buf (a checkpoint or a log page) to the map */
 static int apply_entries(const u8 *buf, u64 len, u64 count, u32 nlines,
 			 u32 nsect, u64 vsize, u32 line_size,
-			 struct line_map **map, u32 *nmap)
+			 struct lmap *lm)
 {
 	u64 off = 0, i;
 	int ret;
 
 	for (i = 0; i < count; i++) {
 		u64 voff;
-		u32 line, j, k;
+		u32 line, k;
+		int64_t j, o;
 		u16 enc, blen;
 		u64 elen;
 		u32 *runs, nruns;
+		bool isnew;
 
 		if (off + 16 > len)
 			return -EINVAL;
@@ -455,13 +580,24 @@ static int apply_entries(const u8 *buf, u64 len, u64 count, u32 nlines,
 		if (voff >= vsize || voff % line_size)
 			return -EINVAL;
 		/* a later entry for the same line offset replaces it */
-		for (j = 0; j < *nmap; j++)
-			if ((*map)[j].voff == voff)
-				break;
+		j = lm_find(lm, 0, voff);
 		if (line == 0xFFFFFFFF) {
-			if (j < *nmap) {
-				free((*map)[j].runs);
-				(*map)[j] = (*map)[--(*nmap)];
+			if (j >= 0) {
+				u32 last = lm->n - 1;
+
+				free(lm->e[j].runs);
+				lm_hdel(lm, 0, j);
+				lm_hdel(lm, 1, j);
+				if (j != last) {
+					lm_hdel(lm, 0, last);
+					lm_hdel(lm, 1, last);
+					lm->e[j] = lm->e[last];
+					lm->n--;
+					lm_hins(lm, 0, j);
+					lm_hins(lm, 1, j);
+				} else {
+					lm->n--;
+				}
 			}
 			off += elen;
 			continue;
@@ -473,9 +609,9 @@ static int apply_entries(const u8 *buf, u64 len, u64 count, u32 nlines,
 		 * previous offset (F-MAP-008, Q-013 b): still held by another
 		 * offset, the cache is damaged
 		 */
-		for (k = 0; k < *nmap; k++)
-			if ((*map)[k].line == line && (*map)[k].voff != voff)
-				return -EINVAL;
+		o = lm_find(lm, 1, line);
+		if (o >= 0 && lm->e[o].voff != voff)
+			return -EINVAL;
 		ret = bitmap_runs(enc, buf + off + 16, blen, nsect, &runs,
 				  &nruns);
 		if (ret)
@@ -486,27 +622,29 @@ static int apply_entries(const u8 *buf, u64 len, u64 count, u32 nlines,
 				free(runs);
 				return -EINVAL;
 			}
-		if (j == *nmap) {
-			struct line_map *m;
-
-			if (*nmap >= nlines) {
+		isnew = j < 0;
+		if (isnew) {
+			if (lm->n >= nlines) {
 				free(runs);
 				return -EINVAL;
 			}
-			m = realloc(*map, (*nmap + 1) * sizeof(**map));
-			if (!m) {
+			ret = lm_reserve(lm);
+			if (ret) {
 				free(runs);
-				return -ENOMEM;
+				return ret;
 			}
-			*map = m;
-			(*nmap)++;
+			j = lm->n++;
 		} else {
-			free((*map)[j].runs);
+			free(lm->e[j].runs);
+			lm_hdel(lm, 1, j);
 		}
-		(*map)[j].voff = voff;
-		(*map)[j].line = line;
-		(*map)[j].runs = runs;
-		(*map)[j].nruns = nruns;
+		lm->e[j].voff = voff;
+		lm->e[j].line = line;
+		lm->e[j].runs = runs;
+		lm->e[j].nruns = nruns;
+		lm_hins(lm, 1, j);
+		if (isnew)
+			lm_hins(lm, 0, j);
 		off += elen;
 	}
 	return 0;
@@ -522,7 +660,32 @@ static bool guid_le_eq(const u8 *le, const u8 *rfc)
 struct cpage {
 	u64 seq;
 	u32 index;
+	u32 type;
 };
+
+static bool all_zero(const u8 *p, size_t len)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		if (p[i])
+			return false;
+	return true;
+}
+
+/* a log page's CRC (+0x24): CRC-32 of the whole page, that field zero */
+static bool page_crc_ok(u8 *page, u32 psize)
+{
+	u32 want = get_le32(page + 0x24), got;
+
+	memset(page + 0x24, 0, 4);
+	got = sspaces_crc32(0, page, psize);
+	page[0x24] = (u8)want;
+	page[0x25] = (u8)(want >> 8);
+	page[0x26] = (u8)(want >> 16);
+	page[0x27] = (u8)(want >> 24);
+	return got == want;
+}
 
 static int cpage_cmp(const void *a, const void *b)
 {
@@ -544,12 +707,14 @@ int ss_cache_load(struct sspaces_reader *cr, const struct sspaces_space *s,
 		  struct ss_overlay *o, struct sspaces_err *err)
 {
 	u64 csize = sspaces_reader_size(cr), logoff, mapoff, dataoff, ck_last = 0;
-	u32 psize, npages, mapsize, ncopies, line_size, nlines, nsect, i, nmap = 0;
-	struct line_map *map = NULL;
+	u32 psize, npages, mapsize, ncopies, line_size, nlines, nsect, i;
+	struct lmap lm = { 0 };
 	struct cpage *pages = NULL;
-	u32 npg = 0, best = ~0U;
+	u32 npg = 0, best = ~0U, slot = ~0U;
 	u64 best_seq = 0;
 	u8 h[0x60], *buf = NULL;
+	const char *why = "";
+	bool fresh;
 	int ret;
 
 	memset(o, 0, sizeof(*o));
@@ -601,19 +766,36 @@ int ss_cache_load(struct sspaces_reader *cr, const struct sspaces_space *s,
 			best_seq = get_le64(buf + 0x28);
 		}
 	}
-	ret = -EINVAL;
-	if (best == ~0U)
-		goto bad;
-	ret = sspaces_read(cr, mapoff + (u64)best * mapsize, buf, mapsize, err);
-	if (ret)
-		goto out;
+	/*
+	 * no copy holds a checkpoint: a cache that has never written one
+	 * (F-MAP-008, Q-015) starts from an empty map and replays every
+	 * type 0 log page from sequence 1; that holds only when every copy
+	 * is zero, as an unused copy is
+	 */
+	fresh = best == ~0U;
+	for (i = 0; fresh && i < ncopies; i++) {
+		ret = sspaces_read(cr, mapoff + (u64)i * mapsize, buf, mapsize,
+				   err);
+		if (ret)
+			goto out;
+		if (!all_zero(buf, mapsize)) {
+			why = "a map copy is neither a checkpoint nor zero";
+			goto bad_fresh;
+		}
+	}
+	if (!fresh) {
+		ret = sspaces_read(cr, mapoff + (u64)best * mapsize, buf,
+				   mapsize, err);
+		if (ret)
+			goto out;
+	}
 	/*
 	 * replay the log pages after the checkpoint's own sequence: +0x38 is
 	 * a log page slot, not the last sequence it includes (F-MAP-008,
 	 * Q-013; checkpoints and log pages share one counter)
 	 */
 	ck_last = best_seq;
-	{
+	if (!fresh) {
 		u64 eoff = get_le64(buf + 0x40);
 		u32 elen = get_le32(buf + 0x48), ecount = get_le32(buf + 0x4C);
 
@@ -621,7 +803,7 @@ int ss_cache_load(struct sspaces_reader *cr, const struct sspaces_space *s,
 		if (eoff > mapsize || elen > mapsize - eoff)
 			goto bad;
 		ret = apply_entries(buf + eoff, elen, ecount, nlines, nsect,
-				    s->size, line_size, &map, &nmap);
+				    s->size, line_size, &lm);
 		if (ret)
 			goto bad_or_out;
 	}
@@ -632,48 +814,109 @@ int ss_cache_load(struct sspaces_reader *cr, const struct sspaces_space *s,
 		goto out;
 	}
 	for (i = 0; i < npages; i++) {
-		ret = sspaces_read(cr, logoff + (u64)i * psize, buf, 0x38, err);
+		/* without a checkpoint every page is read whole, for its CRC */
+		ret = sspaces_read(cr, logoff + (u64)i * psize, buf,
+				   fresh ? psize : 0x38, err);
 		if (ret)
 			goto out;
-		if (memcmp(buf, "SPSLOT\0\0", 8))
+		if (memcmp(buf, "SPSLOT\0\0", 8)) {
+			/*
+			 * every slot after the last page is zero (F-MAP-008,
+			 * "the log of a cache without a checkpoint" (2), V)
+			 */
+			if (fresh && !all_zero(buf, psize)) {
+				slot = i;
+				why = "a log slot is neither a page nor zero";
+				goto bad_fresh;
+			}
 			continue;
+		}
 		ret = -EINVAL;
 		if (!guid_le_eq(buf + 8, s->guid) || get_le32(buf + 0x18) != 1 ||
 		    get_le32(buf + 0x1C) != psize)
 			goto bad;
-		if (get_le32(buf + 0x20) != 0 || get_le64(buf + 0x28) <= ck_last)
+		if (fresh) {
+			/*
+			 * page types 0 (line entries) and 1 (a new state of
+			 * the cache, no line; "the log of a cache without a
+			 * checkpoint" (3)) only; any other type is unknown
+			 */
+			slot = i;
+			why = "log page type";
+			if (get_le32(buf + 0x20) > 1)
+				goto bad_fresh;
+			why = "log page CRC";
+			if (!page_crc_ok(buf, psize))
+				goto bad_fresh;
+		} else if (get_le32(buf + 0x20) != 0 ||
+			   get_le64(buf + 0x28) <= ck_last) {
 			continue;
+		}
 		pages[npg].seq = get_le64(buf + 0x28);
+		pages[npg].type = get_le32(buf + 0x20);
 		pages[npg++].index = i;
 	}
 	qsort(pages, npg, sizeof(*pages), cpage_cmp);
+	/*
+	 * without a checkpoint the log must be the one Windows wrote from
+	 * sequence 1: sequence k in slot k - 1, no gap (F-MAP-008, "the log
+	 * of a cache without a checkpoint" (1), V; Q-015); any other log is
+	 * outside the facts
+	 */
+	if (fresh && !npg) {
+		why = "no log pages";
+		goto bad_fresh;
+	}
+	for (i = 0; fresh && i < npg; i++)
+		if (pages[i].seq != (u64)i + 1 || pages[i].index != i) {
+			slot = pages[i].index;
+			why = "log pages not in sequence from 1";
+			goto bad_fresh;
+		}
 	for (i = 0; i < npg; i++) {
+		/*
+		 * type 1 pages carry no line: skipped wherever they are, never
+		 * applied (F-MAP-008, "the log of a cache without a
+		 * checkpoint" (3), reader rule)
+		 */
+		if (pages[i].type != 0)
+			continue;
 		ret = sspaces_read(cr, logoff + (u64)pages[i].index * psize, buf,
 				   psize, err);
 		if (ret)
 			goto out;
 		ret = apply_entries(buf + 0x38, psize - 0x38,
 				    get_le64(buf + 0x30), nlines, nsect,
-				    s->size, line_size, &map, &nmap);
+				    s->size, line_size, &lm);
 		if (ret)
 			goto bad_or_out;
 	}
 	/* every cached sector run into the overlay */
 	ret = 0;
-	for (i = 0; !ret && i < nmap; i++) {
+	for (i = 0; !ret && i < lm.n; i++) {
 		u32 j;
 
-		for (j = 0; !ret && j < map[i].nruns; j++) {
-			u64 sec = map[i].runs[2 * j], cnt = map[i].runs[2 * j + 1];
+		for (j = 0; !ret && j < lm.e[i].nruns; j++) {
+			u64 sec = lm.e[i].runs[2 * j], cnt = lm.e[i].runs[2 * j + 1];
 
-			ret = add(o, map[i].voff + sec * SECTOR,
+			ret = add(o, lm.e[i].voff + sec * SECTOR,
 				  (u32)(cnt * SECTOR),
-				  dataoff + (u64)map[i].line * line_size +
+				  dataoff + (u64)lm.e[i].line * line_size +
 				  sec * SECTOR, 0, 0, 0);
 		}
 	}
 	if (!ret && o->n)
 		qsort(o->e, o->n, sizeof(*o->e), ov_order);
+	goto out;
+bad_fresh:
+	if (slot != ~0U)
+		ret = ss_fail(err, -EINVAL,
+			      "space %s: damaged write-back cache (no checkpoint; %s, log slot %u)",
+			      s->name, why, slot);
+	else
+		ret = ss_fail(err, -EINVAL,
+			      "space %s: damaged write-back cache (no checkpoint; %s)",
+			      s->name, why);
 	goto out;
 bad_or_out:
 	if (ret != -EINVAL)
@@ -682,9 +925,11 @@ bad:
 	ret = ss_fail(err, -EINVAL, "space %s: damaged write-back cache",
 		      s->name);
 out:
-	for (i = 0; i < nmap; i++)
-		free(map[i].runs);
-	free(map);
+	for (i = 0; i < lm.n; i++)
+		free(lm.e[i].runs);
+	free(lm.e);
+	free(lm.h[0]);
+	free(lm.h[1]);
 	free(pages);
 	free(buf);
 	return ret;
