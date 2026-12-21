@@ -314,7 +314,7 @@ static int sspaces_iterate_devices(struct dm_target *ti,
 
 static struct target_type sspaces_target = {
 	.name = "sspaces",
-	.version = {1, 0, 0},
+	.version = {1, 0, 3},
 	.module = THIS_MODULE,
 	.ctr = sspaces_ctr,
 	.dtr = sspaces_dtr,
@@ -338,4 +338,4 @@ module_exit(dm_sspaces_exit);
 
 MODULE_DESCRIPTION(DM_NAME " read-only target for Storage Spaces virtual disks");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("1.0.0");
+MODULE_VERSION("1.0.3");

@@ -12,10 +12,18 @@ Results: every unit test and lab suite, compare-release --data against
 the 6.18.64 module; fuzz_db 214 million and fuzz_overlay 225 million
 runs with no finding.
 
+runs with no finding. After the gate only the version that the kernel
+target reports changed (MODULE_VERSION and the target version, 1.0.0 to
+1.0.3, so that modinfo and dmsetup targets name the release): the module
+builds without warnings on Linux 6.18.64, 7.3.5 and 7.4.
+
 Changed:
 - **Linux 7.4.** The kernel target builds without warnings and passes
   its read tests on Linux 7.4 (released 2026-12-20), unchanged; tested
   on a representative set of the lab pools.
+- **The kernel module reports 1.0.3.** `modinfo dm-sspaces` and
+  `dmsetup targets` showed 1.0.0 in every release so far; they now name
+  the release.
 
 Fixed:
 - **Pools with storage tier definitions were refused.** When
