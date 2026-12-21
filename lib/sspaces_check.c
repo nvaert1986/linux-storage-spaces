@@ -198,6 +198,105 @@ static void check_rows(struct ctx *c, struct sspaces_reader *r,
 	free(buf);
 }
 
+#define TABLE_COPIES	3	/* a mirror has two or three copies */
+
+/* "count N (groups a b ...)" of one slot, into @b */
+static void slot_text(char *b, size_t n, const struct ss_drt_slot *x)
+{
+	size_t at;
+	unsigned int k;
+
+	if (!x->valid) {
+		snprintf(b, n, "not valid");
+		return;
+	}
+	at = (size_t)snprintf(b, n, "count %u", x->count);
+	for (k = 0; k < x->count && k < SS_DRT_SHOWN && at < n; k++)
+		at += (size_t)snprintf(b + at, n - at, "%s%llu",
+				       k ? " " : " (groups ",
+				       (unsigned long long)x->groups[k]);
+	if (x->count && at < n)
+		snprintf(b + at, n - at, "%s)",
+			 x->count > SS_DRT_SHOWN ? " ..." : "");
+}
+
+/*
+ * 1.0.3: a mirror's dirty region table space is checked copy by copy,
+ * not row by row through the compared read: after a power cut its copies
+ * may differ (F-MAP-004), which is not damage. Each copy's two slots:
+ * signature, count and CRC (a slot failing them: a warning); copies that
+ * differ: a note naming each copy's marks and the marked groups.
+ */
+static void check_table(struct ctx *c, const struct sspaces_set *set,
+			const struct sspaces_pool *p, unsigned int pi,
+			unsigned int si)
+{
+	const struct sspaces_space *s = &p->spaces[si];
+	const char *name = p->spaces[s->parent].name;
+	struct ss_drt_slot slot[TABLE_COPIES][2], *first = NULL;
+	char a[160], b[160], uni[200];
+	bool ok[TABLE_COPIES] = { false }, differ = false;
+	unsigned int k, n, i, j, copies = s->copies, n_g = 0;
+	u64 g[2 * TABLE_COPIES * SS_DRT_SHOWN];
+	size_t at = 0;
+	struct sspaces_err err;
+
+	if (copies > TABLE_COPIES)
+		copies = TABLE_COPIES;
+	for (k = 0; k < copies; k++) {
+		if (ss_drt_read_copy(set, pi, si, (int)k, slot[k], &err))
+			continue;	/* a missing member: reported already */
+		ok[k] = true;
+		for (n = 0; n < 2; n++)
+			if (!slot[k][n].valid)
+				report(c, SSPACES_WARNING, (int)pi, (int)si, -1,
+				       0, 0,
+				       "space %s: dirty region table copy %u slot %c is not valid (signature, count or CRC)",
+				       name, k, n ? 'B' : 'A');
+		if (!first)
+			first = slot[k];
+		else if (memcmp(first, slot[k], sizeof(slot[k])))
+			differ = true;
+	}
+	if (!differ)
+		return;
+	for (k = 0; k < copies; k++) {
+		if (!ok[k])
+			continue;
+		slot_text(a, sizeof(a), &slot[k][0]);
+		slot_text(b, sizeof(b), &slot[k][1]);
+		report(c, SSPACES_INFO, (int)pi, (int)si, -1, 0, 0,
+		       "space %s: dirty region table copy %u: slot A %s, slot B %s",
+		       name, k, a, b);
+		/* the marked groups of every valid slot, each once */
+		for (n = 0; n < 2; n++) {
+			const struct ss_drt_slot *x = &slot[k][n];
+
+			for (i = 0; x->valid && i < x->count &&
+			     i < SS_DRT_SHOWN; i++) {
+				for (j = 0; j < n_g && g[j] != x->groups[i]; j++)
+					;
+				if (j == n_g)
+					g[n_g++] = x->groups[i];
+			}
+		}
+	}
+	uni[0] = 0;
+	for (j = 0; j < n_g && at < sizeof(uni); j++)
+		at += (size_t)snprintf(uni + at, sizeof(uni) - at, "%s%llu",
+				       j ? " " : "", (unsigned long long)g[j]);
+	report(c, SSPACES_INFO, (int)pi, (int)si, -1, 0, 0,
+	       "space %s: the copies of the dirty region table differ, as after a power cut during writes (F-MAP-004), not damage: marked groups %s",
+	       name, n_g ? uni : "none");
+}
+
+/* a mirror's dirty region table space (kind 6, or kind 3 of a mirror) */
+static bool is_table(const struct sspaces_pool *p, const struct sspaces_space *s)
+{
+	return s->parent >= 0 && (s->kind == 6 || s->kind == 3) &&
+	       p->spaces[s->parent].resiliency == SSPACES_MIRROR;
+}
+
 static void check_space(struct ctx *c, const struct sspaces_set *set,
 			const struct sspaces_pool *p, unsigned int pi,
 			unsigned int si, const struct sspaces_check_opts *o)
@@ -214,6 +313,10 @@ static void check_space(struct ctx *c, const struct sspaces_set *set,
 		       ss_copies_ok_tree(p, s) ?
 		       "more drives missing than it tolerates" :
 		       "an extent group has fewer copies than the space, more than twice as many, or one twice (G1)");
+		return;
+	}
+	if (is_table(p, s)) {
+		check_table(c, set, p, pi, si);
 		return;
 	}
 	/* a mirror's dirty regions: a warning; its copies are compared below */

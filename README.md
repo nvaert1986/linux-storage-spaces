@@ -21,7 +21,7 @@ anything else. It comes as:
 The tools and the kernel target share one read engine, so they see a pool
 the same way.
 
-**Status:** release 1.0.2 ([RELEASE-NOTES.md](RELEASE-NOTES.md)).
+**Status:** release 1.0.3 ([RELEASE-NOTES.md](RELEASE-NOTES.md)).
 
 ## Safe by design
 
@@ -84,7 +84,7 @@ team wrote all the code from those facts alone
 Every test pool was made by Windows in a lab, and every virtual disk is
 compared byte for byte, file by file, with what Windows itself recorded
 when it made the pool, through the tools, nbd and the kernel target (on
-Linux 6.18 with and without KASAN, and 7.3). The details, and how to
+Linux 6.18 with and without KASAN, 7.3, and 7.4). The details, and how to
 repeat them, are in [docs/TESTING.md](docs/TESTING.md).
 
 linux-storage-spaces was written with the assistance of Claude AI (Anthropic).

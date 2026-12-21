@@ -235,62 +235,92 @@ static int open_overlay(struct sspaces_reader *r, unsigned int pool,
 #define DRT_MAX		0x3FD
 #define DRT_TAIL	(8 * 1024)
 
-/* one copy of a dirty region table at @off: 0 when it says "in step" */
-static int drt_copy(struct sspaces_reader *d, u64 off, const char *name,
+/* one slot of the table at @off of reader @d: 0 when it was read */
+static int drt_slot(struct sspaces_reader *d, u64 off, struct ss_drt_slot *o,
 		    struct sspaces_err *err)
 {
 	u8 *t = malloc(0x18 + 8 * DRT_MAX);
-	u32 count, crc;
+	u32 crc, i;
 	int ret;
 
+	memset(o, 0, sizeof(*o));
 	if (!t)
 		return ss_fail(err, -ENOMEM, "out of memory");
 	ret = sspaces_read(d, off, t, 0x18, err);
 	if (ret)
 		goto out;
-	count = get_le32(t + 0x10);
-	ret = -EINVAL;
-	if (memcmp(t, "SPACEDRT", 8) || count > DRT_MAX)
-		goto bad;
-	ret = sspaces_read(d, off + 0x18, t + 0x18, 8 * count, err);
+	o->count = get_le32(t + 0x10);
+	if (memcmp(t, "SPACEDRT", 8) || o->count > DRT_MAX)
+		goto out;	/* read, not valid */
+	ret = sspaces_read(d, off + 0x18, t + 0x18, 8 * o->count, err);
 	if (ret)
 		goto out;
 	crc = get_le32(t + 0x14);
 	memset(t + 0x14, 0, 4);
-	ret = -EINVAL;
-	if (sspaces_crc32(0, t, 0x18 + 8 * count) != crc)
-		goto bad;
-	/* entries: regions whose copies may differ, region size open (H) */
-	ret = count ? ss_fail(err, -EOPNOTSUPP,
-			      "space %s: the mirror has %u dirty regions; its copies may differ",
-			      name, count) : 0;
-	goto out;
-bad:
-	ret = ss_fail(err, -EINVAL, "space %s: damaged dirty region table",
-		      name);
+	o->valid = sspaces_crc32(0, t, 0x18 + 8 * o->count) == crc;
+	for (i = 0; i < o->count && i < SS_DRT_SHOWN; i++)
+		o->groups[i] = get_le64(t + 0x18 + 8 * i);
 out:
 	free(t);
 	return ret;
 }
 
+/**
+ * ss_drt_read_copy() - both slots of one copy of a dirty region table
+ * @set: the scanned set
+ * @pool: the pool
+ * @table: the table space (kind 6, or kind 3 of a mirror)
+ * @copy: the copy of the table space, read alone (F-MAP-004: after a
+ *	power cut the copies may differ)
+ * @slot: slot A (at the start) and slot B (8 KiB before the end)
+ * @err: why it could not be read
+ *
+ * Return: 0 when both slots were read (valid or not); else an error (a
+ * missing member: that copy cannot be read).
+ */
+int ss_drt_read_copy(const struct sspaces_set *set, unsigned int pool,
+		     unsigned int table, int copy, struct ss_drt_slot slot[2],
+		     struct sspaces_err *err)
+{
+	struct sspaces_reader *d = NULL;
+	int ret;
+
+	ret = open_space(set, pool, table, 0, true, copy, &d, err);
+	if (ret)
+		return ret;
+	if (sspaces_reader_size(d) < 2 * DRT_TAIL)
+		ret = ss_fail(err, -EINVAL, "dirty region table space too small");
+	if (!ret)
+		ret = drt_slot(d, 0, &slot[0], err);
+	if (!ret)
+		ret = drt_slot(d, sspaces_reader_size(d) - DRT_TAIL, &slot[1],
+			       err);
+	sspaces_space_close(d);
+	return ret;
+}
+
 /*
  * a mirror's internal space (kind 6, or kind 3 on Server 2016 and 2022)
- * is its dirty region table (F-MAP-004): both copies of the table must
- * say the mirror's copies are in step
+ * is its dirty region table (F-MAP-004): every slot of every copy of the
+ * table must say the mirror's copies are in step. The copies of the
+ * table are read one by one: after a power cut they may differ (1.0.3),
+ * which the compared read took for damage. A copy that cannot be read (a
+ * missing member) is left out, as the compared read did.
  */
 static int check_drt(struct sspaces_reader *r, unsigned int pool,
 		     unsigned int space, unsigned int flags,
 		     struct sspaces_err *err)
 {
 	const struct sspaces_pool *p = r->p;
-	struct sspaces_reader *d = NULL;
-	int found = -1, ret;
-	unsigned int i;
+	struct ss_drt_slot slot[2];
+	int found = -1, ret = 0, read = 0;
+	unsigned int i, c, k;
+	u32 dirty = 0;
 
 	for (i = 0; i < p->n_spaces; i++) {
-		const struct sspaces_space *c = &p->spaces[i];
+		const struct sspaces_space *t = &p->spaces[i];
 
-		if (c->parent != (int)space || (c->kind != 6 && c->kind != 3))
+		if (t->parent != (int)space || (t->kind != 6 && t->kind != 3))
 			continue;
 		if (found >= 0)
 			return ss_fail(err, -EOPNOTSUPP,
@@ -302,23 +332,38 @@ static int check_drt(struct sspaces_reader *r, unsigned int pool,
 		return ss_fail(err, -EOPNOTSUPP,
 			       "space %s: mirror without a dirty region table",
 			       r->s->name);
-	ret = open_space(r->set, pool, (unsigned int)found, 0, true, -1, &d,
-			 err);
-	if (ret)
-		return ret;
-	if (sspaces_reader_size(d) < 2 * DRT_TAIL)
-		ret = ss_fail(err, -EINVAL, "space %s: dirty region table space too small",
-			      r->s->name);
-	if (!ret)
-		ret = drt_copy(d, 0, r->s->name, err);
-	if (!ret)
-		ret = drt_copy(d, sspaces_reader_size(d) - DRT_TAIL,
-			       r->s->name, err);
-	sspaces_space_close(d);
-	/* checking: the copies are compared on every read anyway */
-	if (ret == -EOPNOTSUPP && (flags & SSPACES_OPEN_CHECK) &&
-	    strstr(err->msg, "dirty regions"))
-		ret = 0;
+	for (c = 0; c < p->spaces[found].copies; c++) {
+		ret = ss_drt_read_copy(r->set, pool, (unsigned int)found,
+				       (int)c, slot, err);
+		if (ret)
+			continue;
+		read++;
+		for (k = 0; k < 2; k++) {
+			if (!slot[k].valid) {
+				ret = ss_fail(err, -EINVAL,
+					      "space %s: damaged dirty region table",
+					      r->s->name);
+				goto out;
+			}
+			if (slot[k].count > dirty)
+				dirty = slot[k].count;
+		}
+	}
+	ret = read ? 0 : ret;
+	/* entries: regions whose copies may differ */
+	if (!ret && dirty)
+		ret = ss_fail(err, -EOPNOTSUPP,
+			      "space %s: the mirror has %u dirty regions; its copies may differ",
+			      r->s->name, dirty);
+out:
+	/*
+	 * checking: the copies are compared on every read anyway; the
+	 * table itself is checked copy by copy (sspaces-check)
+	 */
+	if ((ret == -EOPNOTSUPP && strstr(err->msg, "dirty regions")) ||
+	    (ret == -EINVAL && strstr(err->msg, "damaged dirty region")))
+		if (flags & SSPACES_OPEN_CHECK)
+			ret = 0;
 	return ret;
 }
 

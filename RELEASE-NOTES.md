@@ -1,3 +1,41 @@
+# linux-storage-spaces 1.0.3 release notes
+
+Release date: 2026-12-21. Release gate: passed on 6239cf9 (checks and
+fuzzing), with the two exceptions the owner decided for this release, as
+for 1.0.2: the kernel tests run on the 6.18.64 module kernel only (the
+fixes are in the user-space library and the checker; the kernel target
+and the table it receives are unchanged), and fuzzing runs `fuzz_db`
+(the pool parser) and `fuzz_overlay` (the space read path) for the full
+time while `fuzz_rec` and `fuzz_table` run as 60-second smoke runs.
+Results: every unit test and lab suite, compare-release --data against
+1.0.2 identical except the intended pool030 check note, itest-kernel on
+the 6.18.64 module; fuzz_db 214 million and fuzz_overlay 225 million
+runs with no finding.
+
+Changed:
+- **Linux 7.4.** The kernel target builds without warnings and passes
+  its read tests on Linux 7.4 (released 2026-12-20), unchanged; tested
+  on a representative set of the lab pools.
+
+Fixed:
+- **Pools with storage tier definitions were refused.** When
+  `New-StorageTier` had added pool-wide tier templates (tier records that
+  belong to no space), 1.0.2 refused the whole pool with "tier of an
+  unknown space". These records are now ignored, as the format facts
+  describe them, and the pool's spaces are read. A space that uses
+  storage tiers itself (for example mirror-accelerated parity) is still
+  refused, now with the message "space with storage tiers": its read path
+  is not in the facts yet.
+- **sspaces-check reported a mirror's dirty region table as damaged
+  after a power cut.** The table's copies legitimately differ when the
+  power went off during writes; 1.0.2 compared them like data, reported
+  an error and left the mirror unchecked. Each copy of the table is now
+  checked on its own (signature, count, checksum): copies that differ
+  are a note naming the groups they mark, a slot that fails its checks is
+  a warning, and the mirror's data is checked as usual. Reading such a
+  mirror is refused as before ("dirty regions; its copies may differ"),
+  now with that message instead of a compare error.
+
 # linux-storage-spaces 1.0.2 release notes
 
 Release date: 2026-12-04. Release gate: passed (checks on db44a73, fuzzing

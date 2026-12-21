@@ -57,6 +57,7 @@ struct layout {
 #define DRT_DUNIT	4	/* a mirror's dirty region table, members 0, 1 */
 
 static uint32_t drt_entries;	/* entries in the table (0: copies in step) */
+static int drt_only = -1;	/* >= 0: the entries on this member's copy only */
 
 static void write_member(const struct layout *L, int i, uint64_t seq)
 {
@@ -164,13 +165,15 @@ static void write_member(const struct layout *L, int i, uint64_t seq)
 		uint64_t at[2] = { 0, UNIT - 8192 };
 		int c;
 
+		uint32_t n = drt_only < 0 || drt_only == i ? drt_entries : 0;
+
 		memset(t, 0, sizeof(t));
 		memcpy(t, "SPACEDRT", 8);
-		t[0x10] = (uint8_t)drt_entries;
-		if (drt_entries)
+		t[0x10] = (uint8_t)n;
+		if (n)
 			t[0x18] = 7;	/* region 7 */
 		{
-			uint32_t crc = sspaces_crc32(0, t, 0x18 + 8 * drt_entries);
+			uint32_t crc = sspaces_crc32(0, t, 0x18 + 8 * n);
 
 			t[0x14] = (uint8_t)crc;
 			t[0x15] = (uint8_t)(crc >> 8);
@@ -566,6 +569,19 @@ static void test_mirror(void)
 	s = scan(2, both);
 	CHECK(open_user(s, &r, &err) == -EOPNOTSUPP);
 	sspaces_free(s);
+	/*
+	 * after a power cut the table's copies may differ (F-MAP-004): copy
+	 * 1 marks group 7, copy 0 is clean; still refused for reading (its
+	 * copies may differ); sspaces-check: test_check_drt
+	 */
+	drt_only = 1;
+	write_member(&L, 0, 5);
+	write_member(&L, 1, 5);
+	s = scan(2, both);
+	CHECK(open_user(s, &r, &err) == -EOPNOTSUPP &&
+	      strstr(err.msg, "dirty regions"));
+	sspaces_free(s);
+	drt_only = -1;
 	drt_entries = 0;
 	write_member(&L, 0, 5);
 	write_member(&L, 1, 5);
@@ -1121,6 +1137,7 @@ struct found {
 	int n[4];
 	uint64_t err_off, err_len;
 	int col_records;
+	int drt_differ, drt_groups;
 };
 
 static void on_find(const struct sspaces_finding *f, void *ctx)
@@ -1136,6 +1153,8 @@ static void on_find(const struct sspaces_finding *f, void *ctx)
 	}
 	if (strstr(f->msg, "column record"))
 		x->col_records++;
+	x->drt_differ += !!strstr(f->msg, "copies of the dirty region table differ");
+	x->drt_groups += !!strstr(f->msg, "marked groups 7");
 }
 
 static int check_members(int n, unsigned int mask, unsigned int sample,
@@ -1190,6 +1209,47 @@ static void test_check(void)
 	CHECK(check_members(3, 7, 1, &x) == 4);
 	CHECK(x.col_records == 1 && x.n[SSPACES_ERROR] == 0);
 	stale_col = -1;
+}
+
+/*
+ * 1.0.3: the dirty region table's copies differ after a power cut
+ * (F-MAP-004): each copy checked on its own, the difference a note with
+ * the marked groups, not damage; a slot that fails its CRC is a warning
+ */
+static void test_check_drt(void)
+{
+	struct layout L = {
+		.sp = { .id = 100, .guid = sg[0], .name = "space1", .kind = 2,
+			.size = UNIT, .col_extent = UNIT, .resiliency = 2,
+			.redundancy = 1, .copies = 2, .columns = 1,
+			.il_log2 = 18 },
+		.n_drives = 2, .n_ext = 2,
+		.e = { { 0, 0, 0, 0, 1 }, { 0, 0, 1, 1, 3 } },
+	};
+	struct found x;
+	uint8_t bad = 0xee;
+	int fd;
+
+	write_member(&L, 0, 5);
+	write_member(&L, 1, 5);
+	CHECK(check_members(2, 3, 1, &x) == 0 && !x.drt_differ);
+	drt_entries = 1;
+	drt_only = 1;
+	write_member(&L, 0, 5);
+	write_member(&L, 1, 5);
+	CHECK(check_members(2, 3, 1, &x) == 4);
+	CHECK(x.n[SSPACES_ERROR] == 0 && x.n[SSPACES_UNCHECKED] == 0 &&
+	      x.drt_differ == 1 && x.drt_groups == 1);
+	/* slot A of copy 0 damaged (its CRC field): a warning, no error */
+	fd = open(path[0], O_RDWR);
+	CHECK(fd >= 0 && pwrite(fd, &bad, 1, (off_t)(DATA_AREA +
+	      DRT_DUNIT * UNIT + 0x14)) == 1);
+	close(fd);
+	CHECK(check_members(2, 3, 1, &x) == 4);
+	CHECK(x.n[SSPACES_ERROR] == 0 && x.n[SSPACES_UNCHECKED] == 0 &&
+	      x.n[SSPACES_WARNING] >= 1);
+	drt_only = -1;
+	drt_entries = 0;
 }
 
 /*
@@ -1263,6 +1323,7 @@ int main(void)
 	RUN(test_journal);
 	RUN(test_check);
 	RUN(test_check_thin);
+	RUN(test_check_drt);
 	for (i = 0; i < 8; i++)
 		unlink(path[i]);
 	rmdir(dir);

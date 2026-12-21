@@ -663,6 +663,13 @@ int ss_pool_build(struct sspaces_pool *p)
 			ret = space_record(p, &f, &parents[p->n_spaces]);
 			break;
 		case SS_REC_TIER:
+			/*
+			 * F-DB-008: "a tier record whose parent is 0 belongs
+			 * to no space and is ignored; it is not damage" (the
+			 * pool-wide templates of New-StorageTier)
+			 */
+			if (!f.k[SS_K_PARENT].v)
+				break;
 			tiers[n_tiers].id = f.id;
 			tiers[n_tiers].ord = n_tiers;
 			tiers[n_tiers++].parent = f.k[SS_K_PARENT].v;
@@ -719,6 +726,21 @@ int ss_pool_build(struct sspaces_pool *p)
 			       tiers[i].id);
 			goto out;
 		}
+	/*
+	 * a space owned through more than one tier is a tiered space whose
+	 * read path is open (F-DB-008, Q-016): refused by name
+	 */
+	for (i = 0; i < n_tiers; i++) {
+		unsigned int j;
+
+		for (j = i + 1; j < n_tiers; j++)
+			if (tiers[j].parent == tiers[i].parent) {
+				refuse(p, -EOPNOTSUPP,
+				       "space with storage tiers (Q-016, its read path is open)",
+				       tiers[i].parent);
+				goto out;
+			}
+	}
 	/* members to drives: by the drive GUID only (FR-001) */
 	for (i = 0; i < p->n_members; i++) {
 		unsigned int j;

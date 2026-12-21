@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH SSPACES-CHECK 8 2026-12-04 "linux-storage-spaces 1.0.2" "System Administration"
+.TH SSPACES-CHECK 8 2026-12-21 "linux-storage-spaces 1.0.3" "System Administration"
 .SH NAME
 sspaces-check \- check a Storage Spaces pool's metadata and redundancy
 .SH SYNOPSIS
@@ -24,7 +24,11 @@ virtual disk and of the internal spaces needed to read it (a parity
 space's write-back cache or journal, a mirror's dirty region table):
 every present mirror copy is compared, and every parity row is checked
 against its parity (both parities on dual parity spaces). A row that does
-not match is reported with its byte range in the virtual disk.
+not match is reported with its byte range in the virtual disk. A mirror's
+dirty region table is checked copy by copy instead: each copy's two
+slots must be valid (signature, count and checksum); copies that differ,
+as after a power cut during writes, are noted with the groups they mark,
+not reported as damage.
 .PP
 Where members are missing, the rows that need them are rebuilt from the
 remaining copies or parity and cannot all be checked; this is noted.

@@ -80,6 +80,22 @@ struct ss_dev {
 __printf(3, 4)
 int ss_fail(struct sspaces_err *err, int code, const char *fmt, ...);
 
+/*
+ * one slot of a mirror's dirty region table (F-MAP-004), as one copy of
+ * the table space holds it: @valid when its signature, count and CRC
+ * hold; @groups the first entries (marked extent groups)
+ */
+#define SS_DRT_SHOWN	8
+struct ss_drt_slot {
+	bool valid;
+	u32 count;
+	u64 groups[SS_DRT_SHOWN];
+};
+
+int ss_drt_read_copy(const struct sspaces_set *set, unsigned int pool,
+		     unsigned int table, int copy, struct ss_drt_slot slot[2],
+		     struct sspaces_err *err);
+
 int ss_dev_open(struct ss_dev *d, const char *path, struct sspaces_err *err);
 void ss_dev_mem(struct ss_dev *d, const char *name, const u8 *buf,
 		size_t len);

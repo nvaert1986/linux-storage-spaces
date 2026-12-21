@@ -393,6 +393,33 @@ static void test_refused_empty(void)
 	refused_empty();
 }
 
+/* F-DB-008: template tiers (parent 0) are ignored; tiered spaces refused */
+static void test_template_tiers(void)
+{
+	const struct sspaces_space *v;
+	struct sspaces_set *s;
+	struct sp17 u = sp(100, 2, 1, 1, UNIT);
+
+	r_reset();
+	r_drive(0);
+	r_space(&u);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_tier(7, 0);
+	r_tier(8, 0);
+	s = scan_members(1);
+	v = user_space(s);
+	CHECK(v && v->n_extents == 1);
+	sspaces_free(s);
+	/* an extent naming a template: no owner */
+	r_extent(7, 1, 0, 0, 1, 1);
+	CHECK(scan_err(1) == -EINVAL);
+	R.n--;
+	/* a space owned through two tiers: refused by name */
+	r_tier(19, 100);
+	r_tier(20, 100);
+	CHECK(scan_err(1) == -EOPNOTSUPP);
+}
+
 static void test_refusals(void)
 {
 	struct sp17 s;
@@ -568,6 +595,7 @@ int main(void)
 	RUN(test_simple);
 	RUN(test_mirror_parity);
 	RUN(test_tier_thin);
+	RUN(test_template_tiers);
 	RUN(test_refusals);
 	RUN(test_refused_empty);
 	RUN(test_members);
