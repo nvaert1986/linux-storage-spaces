@@ -41,6 +41,8 @@ void bi_gpt(struct img *im, uint64_t first_lba, uint64_t last_lba);
 void bi_drive_hdr(struct img *im, uint16_t version, const uint8_t *pool,
 		  const uint8_t *drive, uint16_t flags);
 void bi_store_hdr(struct img *im, const uint8_t *pool, uint64_t seq);
+void bi_store_state(struct img *im, uint16_t state, uint64_t seq,
+		    uint64_t seq_next);
 uint32_t bi_record(struct img *im, uint8_t type, uint8_t version,
 		   const struct body *b);
 void bi_count(struct img *im, uint32_t count);
@@ -95,11 +97,20 @@ void bb_space17(struct body *b, const struct sp17 *s);
 void bb_extent6(struct body *b, uint64_t owner, uint64_t vunit,
 		uint64_t column, uint64_t copy, uint64_t drive,
 		uint64_t dunit);
+void bb_extent6u(struct body *b, uint64_t owner, uint64_t vunit,
+		 uint64_t column, uint64_t copy, uint64_t drive,
+		 uint64_t dunit, uint64_t units);
+void bi_drt_slot(struct img *im, uint64_t off, const uint64_t *e, uint32_t n,
+		 uint64_t seq, const char *sig);
 void bb_tier5(struct body *b, uint64_t id, uint64_t parent);
+void bb_tier(struct body *b, int version, uint64_t id, uint64_t parent,
+	     const uint64_t *pairs, unsigned int n);
 void bi_space_store(uint8_t *buf, const uint8_t *space_guid, uint64_t seq,
 		    const uint8_t *members, int n, const int *cols,
 		    int ncol);
 void bb_pool16(struct body *b, const uint8_t *pool, const char *name);
+void bb_pool16v(struct body *b, const uint8_t *pool, const char *name,
+		uint8_t version);
 void bb_drive8(struct body *b, uint64_t id, const uint8_t *drive,
 	       const char *name);
 

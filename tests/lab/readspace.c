@@ -10,7 +10,17 @@
  *
  * With --copy N, copy N of a mirror alone (a per-copy view).
  *
- * Usage: readspace [--via-table] [--copy N] OUT DEVICE...
+ * With --table-file FILE (spec 005 T022), the space is read through the
+ * first table line of FILE as sspaces-setup --table [--read-write]
+ * printed it (version 1 or 2); with --view N as well, through FILE's
+ * view table line of copy N (sspaces-copy, --copy-views), whose id must
+ * name the version 2 line's instance: the kernel's per-copy read.
+ *
+ * With --space NAME (first), the user space of that name in a pool with
+ * several.
+ *
+ * Usage: readspace [--space NAME] [--via-table] [--copy N] OUT DEVICE...
+ *        readspace [--space NAME] --table-file FILE [--view N] OUT DEVICE...
  * Exit status: 0 read in full, 1 a refusal or error, 2 usage.
  */
 #include <fcntl.h>
@@ -57,12 +67,76 @@ static int via_table(const char *line, struct ssc_space *sp, struct files *f)
 		fprintf(stderr, "readspace: table: %s\n", err);
 		return -1;
 	}
-	/* the member paths follow the 10 layout fields */
-	for (i = 0, m = 3 + 10; i < sp->n_members; i++, m++)
+	/* the member paths follow the layout fields (version 2: 12) */
+	for (i = 0, m = 3 + (sp->version == 1 ? 10 : 12); i < sp->n_members;
+	     i++, m++)
 		f->fd[i] = strcmp(argv[m], "-") ? open(argv[m], O_RDONLY) : -1;
 	free(argv);
 	free(copy);
 	return 0;
+}
+
+/*
+ * the first sspaces line of @path in *@line (malloc'd), and with @view
+ * >= 0 the sspaces-copy line of that copy in @vline
+ */
+static int table_file(const char *path, int view, char **line, char *vline,
+		      size_t vlen)
+{
+	FILE *f = fopen(path, "r");
+	char *l = NULL;
+	size_t cap = 0;
+	ssize_t n;
+
+	*line = NULL;
+	while (f && (n = getline(&l, &cap, f)) > 0) {
+		unsigned long long a, b;
+		unsigned int c;
+		char type[32];
+
+		if (l[n - 1] == '\n')
+			l[n - 1] = 0;
+		if (sscanf(l, "%llu %llu %31s", &a, &b, type) != 3)
+			continue;
+		if (!*line && !strcmp(type, "sspaces"))
+			*line = strdup(l);
+		else if (view >= 0 && !strcmp(type, "sspaces-copy") &&
+			 sscanf(l, "%*u %*u %*s %*u %*s %u", &c) == 1 &&
+			 c == (unsigned int)view)
+			snprintf(vline, vlen, "%s", l);
+	}
+	free(l);
+	if (f)
+		fclose(f);
+	return !*line || (view >= 0 && !vline[0]) ? -1 : 0;
+}
+
+/* the view line parses (ssc_parse_copy) and names @sp's instance, @copy */
+static int view_check(const char *vline, const struct ssc_space *sp, u32 copy)
+{
+	char *d = strdup(vline), *tok, *save = NULL, *argv[16], err[160];
+	unsigned int argc = 0;
+	u8 id[SSC_ID_LEN];
+	u32 c;
+	int ret;
+
+	if (!d)
+		return -1;
+	for (tok = strtok_r(d, " ", &save); tok && argc < 16;
+	     tok = strtok_r(NULL, " ", &save))
+		argv[argc++] = tok;
+	ret = argc < 4 ? -1 :
+	      ssc_parse_copy(argc - 3, argv + 3, id, &c, err, sizeof(err));
+	if (ret)
+		fprintf(stderr, "readspace: view table: %s\n",
+			argc < 4 ? "too short" : err);
+	else if (sp->version != SSC_TABLE_VERSION_RW ||
+		 memcmp(id, sp->id, SSC_ID_LEN) || c != copy || c >= sp->copies) {
+		fprintf(stderr, "readspace: the view table names another instance or copy\n");
+		ret = -1;
+	}
+	free(d);
+	return ret;
 }
 
 static int all_zero(const unsigned char *p, size_t n)
@@ -100,17 +174,37 @@ int main(int argc, char **argv)
 	unsigned long long off, size;
 	int fd, rc = 1, tty;
 
-	int via = argc > 1 && !strcmp(argv[1], "--via-table");
+	const char *want = NULL;
+	int via;
+
+	if (argc > 2 && !strcmp(argv[1], "--space")) {
+		want = argv[2];
+		argv += 2;
+		argc -= 2;
+	}
+	via = argc > 1 && !strcmp(argv[1], "--via-table");
 	struct ssc_space sp = { 0 };
 	struct ssc_scratch scr;
 	struct files fl;
 	struct ssc_io io = { file_read, &fl };
 
-	int copy = -1;
+	int copy = -1, view = -1;
+	char *tfile = NULL, vline[256] = "";
 
 	if (via) {
 		argv++;
 		argc--;
+	}
+	if (argc > 2 && !strcmp(argv[1], "--table-file")) {
+		tfile = argv[2];
+		via = 1;
+		argv += 2;
+		argc -= 2;
+		if (argc > 2 && !strcmp(argv[1], "--view")) {
+			view = atoi(argv[2]);
+			argv += 2;
+			argc -= 2;
+		}
 	}
 	if (argc > 2 && !strcmp(argv[1], "--copy")) {
 		copy = atoi(argv[2]);
@@ -118,7 +212,8 @@ int main(int argc, char **argv)
 		argc -= 2;
 	}
 	if (argc < 3) {
-		fprintf(stderr, "Usage: readspace [--via-table] OUT DEVICE...\n");
+		fprintf(stderr, "Usage: readspace [--via-table] [--copy N] OUT DEVICE...\n"
+			"       readspace --table-file FILE [--view N] OUT DEVICE...\n");
 		return 2;
 	}
 	s = sspaces_scan((const char *const *)argv + 2,
@@ -131,7 +226,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	for (i = 0; i < s->pools[0].n_spaces; i++)
-		if (s->pools[0].spaces[i].kind == 2) {
+		if (s->pools[0].spaces[i].kind == 2 &&
+		    (!want || !strcmp(s->pools[0].spaces[i].name, want))) {
 			spi = i;
 			found++;
 		}
@@ -150,11 +246,19 @@ int main(int argc, char **argv)
 		goto out;
 	}
 	if (via) {
-		char *line;
+		char *line = NULL;
 
-		if (sspaces_table(r, &line, &err) ||
-		    via_table(line, &sp, &fl) || ssc_scratch_init(&scr, &sp)) {
+		if (tfile ? table_file(tfile, view, &line, vline,
+				       sizeof(vline)) :
+		    sspaces_table(r, &line, &err)) {
 			fprintf(stderr, "readspace: no table\n");
+			free(line);
+			goto out;
+		}
+		if (via_table(line, &sp, &fl) || ssc_scratch_init(&scr, &sp) ||
+		    (view >= 0 && view_check(vline, &sp, (u32)view))) {
+			fprintf(stderr, "readspace: no table\n");
+			free(line);
 			goto out;
 		}
 		free(line);
@@ -175,7 +279,9 @@ int main(int argc, char **argv)
 		if (via) {
 			char e2[256];
 
-			if (ssc_read(&sp, &io, &scr, off, buf, n, e2,
+			if (view >= 0 ? ssc_read_copy(&sp, &io, (u32)view, off,
+						      buf, n, e2, sizeof(e2)) :
+			    ssc_read(&sp, &io, &scr, off, buf, n, e2,
 				     sizeof(e2))) {
 				fprintf(stderr, "readspace: at %llu: %s\n",
 					off, e2);

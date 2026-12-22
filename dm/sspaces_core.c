@@ -152,8 +152,121 @@ static int hexval(char c)
 	return -1;
 }
 
+static int validate_v2(struct ssc_space *sp, char *err, size_t errlen);
+
+/* an instance id: exactly 32 lower-case hex digits (FR-062) */
+static int next_id(struct args *a, u8 id[SSC_ID_LEN])
+{
+	const char *h;
+	u32 k;
+
+	if (a->i >= a->argc)
+		return -EINVAL;
+	h = a->argv[a->i++];
+	if (strlen(h) != 2 * SSC_ID_LEN)
+		return -EINVAL;
+	for (k = 0; k < SSC_ID_LEN; k++) {
+		int hi = hexval(h[2 * k]), lo = hexval(h[2 * k + 1]);
+
+		if (hi < 0 || lo < 0)
+			return -EINVAL;
+		id[k] = (u8)(hi << 4 | lo);
+	}
+	return 0;
+}
+
 /**
- * ssc_parse() - parse and validate a table (version 1)
+ * ssc_parse_copy() - parse a per-copy view's table, "1 <id> <copy>"
+ *	(target sspaces-copy, FR-080, FR-081)
+ * @argc: number of arguments
+ * @argv: the arguments after the target name
+ * @id: the instance id of its read-write instance
+ * @copy: the copy number (below SSC_MAX_COPIES; the instance's copies
+ *	are checked by the caller)
+ * @err: message on failure
+ * @errlen: its size
+ *
+ * Return: 0 or -EINVAL.
+ */
+int ssc_parse_copy(unsigned int argc, char **argv, u8 id[SSC_ID_LEN],
+		   u32 *copy, char *err, size_t errlen)
+{
+	struct args a = { argc, argv, 0 };
+	u32 ver;
+
+	if (next_u32(&a, &ver, ~0U) || ver != 1) {
+		fail(err, errlen, "view table version");
+		return -EINVAL;
+	}
+	if (next_id(&a, id) || next_u32(&a, copy, SSC_MAX_COPIES - 1) ||
+	    a.i != a.argc) {
+		fail(err, errlen, "view table: <instance id> <copy>");
+		return -EINVAL;
+	}
+	return 0;
+}
+
+/* version 2: the dirty region table copies and their kept bytes */
+static int parse_drt(struct ssc_space *sp, struct args *a, char *err,
+		     size_t errlen)
+{
+	u32 i, j, k;
+
+	if (next_u32(a, &sp->n_drt, SSC_MAX_COPIES)) {
+		fail(err, errlen, "table: dirty region table copies");
+		return -EINVAL;
+	}
+	if (!sp->n_drt)
+		return 0;
+	sp->drt = ssc_calloc(sp->n_drt, sizeof(*sp->drt));
+	if (!sp->drt) {
+		fail(err, errlen, "out of memory");
+		return -ENOMEM;
+	}
+	for (i = 0; i < sp->n_drt; i++) {
+		struct ssc_drt_copy *d = &sp->drt[i];
+
+		if (next_u32(a, &d->member, SSC_MAX_MEMBERS - 1) ||
+		    next_u64(a, &d->slot[0]) || next_u64(a, &d->slot[1])) {
+			fail(err, errlen, "table: dirty region table copy %u", i);
+			return -EINVAL;
+		}
+		for (j = 0; j < 2; j++) {
+			const char *h;
+
+			if (a->i >= a->argc) {
+				fail(err, errlen, "table: kept bytes missing");
+				return -EINVAL;
+			}
+			h = a->argv[a->i++];
+			if (!strcmp(h, "z"))
+				continue;	/* zeros: d->kept[j] stays NULL */
+			if (strlen(h) != 2 * (size_t)SSC_DRT_KEPT) {
+				fail(err, errlen, "table: kept bytes length");
+				return -EINVAL;
+			}
+			d->kept[j] = ssc_calloc(1, SSC_DRT_KEPT);
+			if (!d->kept[j]) {
+				fail(err, errlen, "out of memory");
+				return -ENOMEM;
+			}
+			for (k = 0; k < SSC_DRT_KEPT; k++) {
+				int hi = hexval(h[2 * k]), lo = hexval(h[2 * k + 1]);
+
+				if (hi < 0 || lo < 0) {
+					fail(err, errlen, "table: kept bytes digits");
+					return -EINVAL;
+				}
+				d->kept[j][k] = (u8)(hi << 4 | lo);
+			}
+		}
+	}
+	return 0;
+}
+
+/**
+ * ssc_parse() - parse and validate a table (version 1, or version 2 for
+ *	read-write: no overlay, the dirty region table copies instead)
  * @sp: the space to fill; free it with ssc_free()
  * @argc: number of arguments
  * @argv: the arguments after the target name (member paths are taken
@@ -171,15 +284,22 @@ int ssc_parse(struct ssc_space *sp, unsigned int argc, char **argv,
 	u64 missing = 0;
 
 	memset(sp, 0, sizeof(*sp));
-	if (next_u32(&a, &ver, ~0U) || ver != SSC_TABLE_VERSION) {
+	if (next_u32(&a, &ver, ~0U) ||
+	    (ver != SSC_TABLE_VERSION && ver != SSC_TABLE_VERSION_RW)) {
 		fail(err, errlen, "table version");
 		return -EINVAL;
 	}
+	sp->version = ver;
 	if (next_u32(&a, &sp->res, 3) || next_u32(&a, &sp->columns, ~0U) ||
 	    next_u32(&a, &sp->redundancy, ~0U) ||
 	    next_u32(&a, &sp->copies, ~0U) ||
 	    next_u64(&a, &sp->interleave) || next_u64(&a, &sp->group_bytes) ||
 	    next_u64(&a, &sp->size) || next_u32(&a, &sp->thin, 1) ||
+	    /* version 2: the pool's logical sector size (FR-019) */
+	    (ver == SSC_TABLE_VERSION_RW &&
+	     (next_u32(&a, &sp->lss, 4096) ||
+	      (sp->lss != 512 && sp->lss != 4096) ||
+	      next_id(&a, sp->id))) ||
 	    next_u32(&a, &sp->n_members, SSC_MAX_MEMBERS)) {
 		fail(err, errlen, "table layout");
 		return -EINVAL;
@@ -191,6 +311,11 @@ int ssc_parse(struct ssc_space *sp, unsigned int argc, char **argv,
 		}
 		if (!strcmp(a.argv[a.i++], "-"))
 			missing |= 1ULL << i;
+	}
+	/* version 2: every member present (FR-013) */
+	if (ver == SSC_TABLE_VERSION_RW && missing) {
+		fail(err, errlen, "table: a missing member in a read-write table");
+		return -EINVAL;
 	}
 	if (next_u32(&a, &sp->n_ext, SSC_MAX_EXTENTS)) {
 		fail(err, errlen, "table extent count");
@@ -215,6 +340,23 @@ int ssc_parse(struct ssc_space *sp, unsigned int argc, char **argv,
 		/* an extent on a member given as "-" is missing */
 		if (e->member < sp->n_members && (missing >> e->member & 1))
 			e->member = SSC_NO_MEMBER;
+	}
+	if (ver == SSC_TABLE_VERSION_RW) {
+		int r = parse_drt(sp, &a, err, errlen);
+
+		if (r == -ENOMEM)
+			goto nomem;
+		if (r)
+			goto bad;
+		if (a.i != a.argc) {
+			fail(err, errlen, "table has %u extra arguments",
+			     a.argc - a.i);
+			goto bad;
+		}
+		if (ssc_validate(sp, err, errlen) ||
+		    validate_v2(sp, err, errlen))
+			goto bad;
+		return 0;
 	}
 	if (next_u32(&a, &sp->n_ov, SSC_MAX_OVERLAY)) {
 		fail(err, errlen, "table overlay count");
@@ -438,8 +580,203 @@ int ssc_validate(struct ssc_space *sp, char *err, size_t errlen)
 	return 0;
 }
 
+/*
+ * the version 2 checks (plan, "The read-write dm table"): simple or
+ * mirror, no overlay, the logical sector size 512 or 4096 with the
+ * interleave and every extent and slot whole sectors of it (FR-019),
+ * every extent present and in step, every group with exactly one extent
+ * per column and copy 0 to copies - 1, a mirror of one column with at
+ * most 1021 groups and a table copy per copy, its slots 8 KiB, apart and
+ * outside every data extent
+ */
+/* a data extent's place on its member, for the overlap check */
+struct ext_key {
+	u64 off;
+	u32 member;
+};
+
+static bool key_lt(const struct ext_key *a, const struct ext_key *b)
+{
+	return a->member < b->member ||
+	       (a->member == b->member && a->off < b->off);
+}
+
+static void sift_down(struct ext_key *k, u32 i, u32 n)
+{
+	struct ext_key t;
+	u32 c;
+
+	while ((c = 2 * i + 1) < n) {
+		if (c + 1 < n && key_lt(&k[c], &k[c + 1]))
+			c++;
+		if (!key_lt(&k[i], &k[c]))
+			return;
+		t = k[i];
+		k[i] = k[c];
+		k[c] = t;
+		i = c;
+	}
+}
+
+/* heap sort: no libc in the core, and n log n for 2^22 extents */
+static void sort_keys(struct ext_key *k, u32 n)
+{
+	struct ext_key t;
+	u32 i;
+
+	for (i = n / 2; i-- > 0;)
+		sift_down(k, i, n);
+	for (i = n; i-- > 1;) {
+		t = k[0];
+		k[0] = k[i];
+		k[i] = t;
+		sift_down(k, 0, i);
+	}
+}
+
+/* version 2: no two data extents on one member overlap (review m4) */
+static int extents_apart(const struct ssc_space *sp, u64 col_ext, char *err,
+			 size_t errlen)
+{
+	struct ext_key *k;
+	u32 i;
+	int ret = 0;
+
+	if (sp->n_ext < 2)
+		return 0;
+	k = ssc_calloc(sp->n_ext, sizeof(*k));
+	if (!k) {
+		fail(err, errlen, "out of memory");
+		return -ENOMEM;
+	}
+	for (i = 0; i < sp->n_ext; i++) {
+		k[i].off = sp->ext[i].off;
+		k[i].member = sp->ext[i].member;
+	}
+	sort_keys(k, sp->n_ext);
+	for (i = 1; i < sp->n_ext && !ret; i++)
+		if (k[i].member == k[i - 1].member &&
+		    k[i].off < k[i - 1].off + col_ext) {
+			fail(err, errlen, "table: data extents overlap on member %u",
+			     k[i].member);
+			ret = -EINVAL;
+		}
+	ssc_kfree(k);
+	return ret;
+}
+
+static int validate_v2(struct ssc_space *sp, char *err, size_t errlen)
+{
+	u64 col_ext = sp->group_bytes / sp->columns, groups = 0;
+	u32 i, j, s, t, col, c;
+
+	if ((sp->res != SSC_SIMPLE && sp->res != SSC_MIRROR) || sp->n_ov ||
+	    sp->n_tails) {
+		fail(err, errlen, "table: read-write is for simple and mirror spaces only");
+		return -EINVAL;
+	}
+	if ((sp->lss != 512 && sp->lss != 4096) || sp->interleave % sp->lss) {
+		fail(err, errlen, "table: logical sector size");
+		return -EINVAL;
+	}
+	for (i = 0; i < sp->n_ext; i++)
+		if (sp->ext[i].off % sp->lss) {
+			fail(err, errlen, "table: extent %u not on a logical sector", i);
+			return -EINVAL;
+		}
+	for (i = 0; i < sp->n_ext;) {
+		u64 v = sp->ext[i].vunit;
+
+		groups++;
+		for (col = 0; col < sp->columns; col++)
+			for (c = 0; c < sp->copies; c++, i++)
+				if (i >= sp->n_ext || sp->ext[i].vunit != v ||
+				    sp->ext[i].column != col ||
+				    sp->ext[i].copy != c ||
+				    sp->ext[i].member == SSC_NO_MEMBER ||
+				    sp->ext[i].state != SSC_IN_STEP) {
+					fail(err, errlen,
+					     "table: group unit %llu is not one present extent in step per column and copy",
+					     (unsigned long long)v);
+					return -EINVAL;
+				}
+		if (i < sp->n_ext && sp->ext[i].vunit == v) {
+			fail(err, errlen, "table: group unit %llu has extra extents",
+			     (unsigned long long)v);
+			return -EINVAL;
+		}
+	}
+	if (extents_apart(sp, col_ext, err, errlen))
+		return -EINVAL;
+	if (sp->res == SSC_SIMPLE) {
+		if (sp->n_drt) {
+			fail(err, errlen, "table: a simple space has no dirty region table");
+			return -EINVAL;
+		}
+		return 0;
+	}
+	if (sp->columns != 1 || groups > SSC_DRT_MAX ||
+	    sp->n_drt != sp->copies) {
+		fail(err, errlen, "table: mirror columns, group count or table copies");
+		return -EINVAL;
+	}
+	for (i = 0; i < sp->n_drt; i++) {
+		const struct ssc_drt_copy *d = &sp->drt[i];
+
+		if (d->member >= sp->n_members) {
+			fail(err, errlen, "table: table copy %u member", i);
+			return -EINVAL;
+		}
+		for (s = 0; s < 2; s++) {
+			u64 o = d->slot[s];
+
+			if (o % sp->lss || o > ~0ULL - SSC_DRT_SLOT) {
+				fail(err, errlen, "table: table copy %u slot offset", i);
+				return -EINVAL;
+			}
+			/* apart from every data extent on its member */
+			for (j = 0; j < sp->n_ext; j++) {
+				const struct ssc_extent *e = &sp->ext[j];
+
+				if (e->member == d->member &&
+				    o < e->off + col_ext &&
+				    e->off < o + SSC_DRT_SLOT) {
+					fail(err, errlen,
+					     "table: table copy %u slot overlaps a data extent", i);
+					return -EINVAL;
+				}
+			}
+			/* apart from every other slot on that member */
+			for (j = 0; j < sp->n_drt; j++)
+				for (t = 0; t < 2; t++) {
+					u64 p = sp->drt[j].slot[t];
+
+					if ((j == i && t == s) ||
+					    sp->drt[j].member != d->member)
+						continue;
+					if (o < p + SSC_DRT_SLOT &&
+					    p < o + SSC_DRT_SLOT) {
+						fail(err, errlen,
+						     "table: table slots overlap");
+						return -EINVAL;
+					}
+				}
+		}
+	}
+	return 0;
+}
+
 void ssc_free(struct ssc_space *sp)
 {
+	u32 i;
+
+	for (i = 0; sp->drt && i < sp->n_drt; i++) {
+		ssc_kfree(sp->drt[i].kept[0]);
+		ssc_kfree(sp->drt[i].kept[1]);
+	}
+	ssc_kfree(sp->drt);
+	sp->drt = NULL;
+	sp->n_drt = 0;
 	ssc_kfree(sp->ext);
 	ssc_kfree(sp->ov);
 	ssc_kfree(sp->tails);
@@ -472,6 +809,40 @@ void ssc_scratch_free(struct ssc_scratch *scr)
 }
 
 /* --- reading --- */
+
+/**
+ * struct where - where one byte of the space lies (F-MAP-001, F-MAP-003)
+ * @vunit: virtual unit of its extent group
+ * @k: number of its piece in the group (data pieces, interleave each)
+ * @in: offset in that piece
+ * @n: bytes from there to the end of the piece, at most the length asked
+ * @col: simple and mirror: the column of the piece
+ * @coff: simple and mirror: the offset in that column's extent
+ */
+struct where {
+	u64 vunit;
+	u64 k;
+	u64 in;
+	size_t n;
+	u32 col;
+	u64 coff;
+};
+
+/* the placement both reads and writes use */
+static void locate(const struct ssc_space *sp, u64 off, size_t len,
+		   struct where *w)
+{
+	u64 x = off % sp->group_bytes;
+
+	w->vunit = off / sp->group_bytes * (sp->group_bytes / UNIT);
+	w->k = x / sp->interleave;
+	w->in = x % sp->interleave;
+	w->n = (size_t)(sp->interleave - w->in);
+	if (w->n > len)
+		w->n = len;
+	w->col = (u32)(w->k % sp->columns);
+	w->coff = (w->k / sp->columns) * sp->interleave + w->in;
+}
 
 static u32 group_first(const struct ssc_space *sp, u64 vunit)
 {
@@ -742,14 +1113,17 @@ int ssc_read(const struct ssc_space *sp, const struct ssc_io *io,
 		return -EINVAL;
 	}
 	while (len) {
-		u64 vunit = off / sp->group_bytes * (sp->group_bytes / UNIT);
-		u64 x = off % sp->group_bytes;
-		u64 k = x / sp->interleave, in = x % sp->interleave;
-		size_t n = (size_t)(sp->interleave - in);
-		u32 first = group_first(sp, vunit);
+		struct where w;
+		u64 vunit, k, in;
+		size_t n;
+		u32 first;
 
-		if (n > len)
-			n = len;
+		locate(sp, off, len, &w);
+		vunit = w.vunit;
+		k = w.k;
+		in = w.in;
+		n = w.n;
+		first = group_first(sp, vunit);
 		if (first >= sp->n_ext || sp->ext[first].vunit != vunit) {
 			if (!sp->thin) {
 				fail(err, errlen,
@@ -766,10 +1140,8 @@ int ssc_read(const struct ssc_space *sp, const struct ssc_io *io,
 			memcpy(dst, row_piece(sp, scr, (u32)(k % sp->k)) + in,
 			       n);
 		} else {
-			ret = read_piece(sp, io, scr, first, vunit,
-					 (u32)(k % sp->columns),
-					 (k / sp->columns) * sp->interleave + in,
-					 dst, n, err, errlen);
+			ret = read_piece(sp, io, scr, first, vunit, w.col,
+					 w.coff, dst, n, err, errlen);
 			if (ret)
 				return -EIO;
 		}
@@ -801,4 +1173,624 @@ u64 ssc_table_args(const struct ssc_space *sp)
 	for (i = 0; i < sp->n_ov; i++)
 		n += 5 + 2 * (u64)sp->ov[i].nsrc;
 	return n;
+}
+
+/* --- writes (spec 005) --- */
+
+/**
+ * ssc_write_plan_max() - the most pieces ssc_write_plan() gives for @len
+ * @sp: the space
+ * @len: length of the write
+ *
+ * Return: the size of the piece array the caller passes.
+ */
+u64 ssc_write_plan_max(const struct ssc_space *sp, size_t len)
+{
+	return ((u64)len / sp->interleave + 2) * sp->copies;
+}
+
+/* the first extent of group @vunit, or n_ext when the group has none */
+static u32 group_of(const struct ssc_space *sp, u64 vunit)
+{
+	u32 first = group_first(sp, vunit);
+
+	return first < sp->n_ext && sp->ext[first].vunit == vunit ? first :
+	       sp->n_ext;
+}
+
+/**
+ * ssc_write_plan() - the pieces of a write, per column and copy
+ * @sp: a simple or mirror space without overlay
+ * @off: byte offset
+ * @len: length
+ * @pc: the pieces, in the order of the range, every copy of a piece in
+ *	turn (FR-021, FR-022: every copy of every column it touches)
+ * @max: the size of @pc (ssc_write_plan_max())
+ * @n: the number of pieces
+ * @err: message on failure
+ * @errlen: its size
+ *
+ * Placement is the one of ssc_read() (F-MAP-001, F-MAP-003, F-MAP-004).
+ * Nothing is planned for a request any part of which lies in a group
+ * without extents: a thin space fails it with -ENOSPC (FR-023).
+ *
+ * Return: 0; -EINVAL for a range outside the space, a space that is not
+ * simple or mirror, an overlay, or a too small @pc; -ENOSPC as above;
+ * -EIO for a column whose extents are not exactly one present copy in
+ * step per copy number below @sp->copies.
+ */
+int ssc_write_plan(const struct ssc_space *sp, u64 off, size_t len,
+		   struct ssc_wpiece *pc, u32 max, u32 *n, char *err,
+		   size_t errlen)
+{
+	u64 g, last, b;
+	u32 i, c;
+
+	*n = 0;
+	if ((sp->res != SSC_SIMPLE && sp->res != SSC_MIRROR) || sp->n_ov) {
+		fail(err, errlen, "space not writable");
+		return -EINVAL;
+	}
+	if (off > sp->size || len > sp->size - off) {
+		fail(err, errlen, "write past the end");
+		return -EINVAL;
+	}
+	if (!len)
+		return 0;
+	/* every group of the range first: nothing is planned on a failure */
+	last = (off + len - 1) / sp->group_bytes;
+	for (g = off / sp->group_bytes; g <= last; g++) {
+		u64 vunit = g * (sp->group_bytes / UNIT);
+
+		if (group_of(sp, vunit) == sp->n_ext) {
+			fail(err, errlen, "group unit %llu is not allocated",
+			     (unsigned long long)vunit);
+			return sp->thin ? -ENOSPC : -EIO;
+		}
+	}
+	for (b = 0; b < len;) {
+		struct where w;
+		u32 first;
+
+		locate(sp, off + b, len - (size_t)b, &w);
+		first = group_of(sp, w.vunit);
+		for (i = first, c = 0; i < sp->n_ext &&
+		     sp->ext[i].vunit == w.vunit; i++) {
+			const struct ssc_extent *e = &sp->ext[i];
+			struct ssc_wpiece *p;
+
+			if (e->column != w.col)
+				continue;
+			if (e->member == SSC_NO_MEMBER ||
+			    e->state != SSC_IN_STEP || e->copy != c) {
+				fail(err, errlen,
+				     "group unit %llu column %u copy %u not writable",
+				     (unsigned long long)w.vunit, w.col, c);
+				return -EIO;
+			}
+			if (*n >= max) {
+				fail(err, errlen, "too many write pieces");
+				return -EINVAL;
+			}
+			p = &pc[(*n)++];
+			p->vunit = w.vunit;
+			p->column = w.col;
+			p->copy = c++;
+			p->member = e->member;
+			p->off = e->off + w.coff;
+			p->len = (u32)w.n;
+			p->boff = b;
+		}
+		if (c != sp->copies) {
+			fail(err, errlen,
+			     "group unit %llu column %u has %u copies, not %u",
+			     (unsigned long long)w.vunit, w.col, c, sp->copies);
+			return -EIO;
+		}
+		b += w.n;
+	}
+	return 0;
+}
+
+/* --- the dirty region table (spec 005, FR-016, FR-030 to FR-035) --- */
+
+/**
+ * ssc_crc32() - CRC-32 as zlib computes it (reflected, 0xEDB88320, the
+ *	register and the result inverted)
+ * @buf: the bytes
+ * @len: their number
+ *
+ * Return: the CRC.
+ */
+u32 ssc_crc32(const void *buf, size_t len)
+{
+	const u8 *p = buf;
+	u32 crc = ~0U;
+	unsigned int b;
+
+	while (len--) {
+		crc ^= *p++;
+		for (b = 0; b < 8; b++)
+			crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1)));
+	}
+	return ~crc;
+}
+
+static void put_le32(u8 *p, u32 v)
+{
+	unsigned int i;
+
+	for (i = 0; i < 4; i++)
+		p[i] = (u8)(v >> (8 * i));
+}
+
+static void put_le64(u8 *p, u64 v)
+{
+	unsigned int i;
+
+	for (i = 0; i < 8; i++)
+		p[i] = (u8)(v >> (8 * i));
+}
+
+/**
+ * ssc_drt_build() - one table slot
+ * @slot: SSC_DRT_SLOT bytes to fill
+ * @entries: the entries
+ * @n: their number, at most SSC_DRT_MAX
+ * @kept: the SSC_DRT_KEPT bytes after the header as found (FR-035), or
+ *	NULL for zeros: the bytes beyond the count come from there
+ *
+ * Signature "SPACEDRT", sequence 0 (the marking rule of FR-030), the
+ * count, the CRC-32 of the first 0x18 + 8 x @n bytes with the CRC field
+ * zero, then the entries; little-endian (FR-016).
+ *
+ * Return: 0, or -EINVAL for more than SSC_DRT_MAX entries.
+ */
+int ssc_drt_build(u8 *slot, const u64 *entries, u32 n, const u8 *kept)
+{
+	u32 i;
+
+	if (n > SSC_DRT_MAX)
+		return -EINVAL;
+	memcpy(slot, "SPACEDRT", 8);
+	put_le64(slot + 0x08, 0);
+	put_le32(slot + 0x10, n);
+	put_le32(slot + 0x14, 0);
+	if (kept)
+		memcpy(slot + SSC_DRT_HDR, kept, SSC_DRT_KEPT);
+	else
+		memset(slot + SSC_DRT_HDR, 0, SSC_DRT_KEPT);
+	for (i = 0; i < n; i++)
+		put_le64(slot + SSC_DRT_HDR + 8 * i, entries[i]);
+	put_le32(slot + 0x14, ssc_crc32(slot, SSC_DRT_HDR + 8 * (size_t)n));
+	return 0;
+}
+
+/**
+ * ssc_drt_init() - the table state of a mirror: its existing groups, none
+ *	marked; the caller fills @drt->n_copies and @drt->copy
+ * @drt: the state to fill; free it with ssc_drt_free()
+ * @sp: a validated mirror space
+ *
+ * Return: 0; -EINVAL for a space that is not a mirror or that has more
+ * than SSC_DRT_MAX groups (FR-017); -ENOMEM.
+ */
+int ssc_drt_init(struct ssc_drt *drt, const struct ssc_space *sp)
+{
+	u32 i, n = 0;
+
+	memset(drt, 0, sizeof(*drt));
+	if (sp->res != SSC_MIRROR)
+		return -EINVAL;
+	for (i = 0; i < sp->n_ext; i++)
+		if (!i || sp->ext[i].vunit != sp->ext[i - 1].vunit)
+			if (++n > SSC_DRT_MAX)
+				return -EINVAL;
+	drt->grp = ssc_calloc(n ? n : 1, sizeof(*drt->grp));
+	drt->entries = ssc_calloc(SSC_DRT_MAX, sizeof(u64));
+	drt->next = ssc_calloc(SSC_DRT_MAX, sizeof(u64));
+	if (!drt->grp || !drt->entries || !drt->next) {
+		ssc_drt_free(drt);
+		return -ENOMEM;
+	}
+	for (i = 0; i < sp->n_ext; i++)
+		if (!i || sp->ext[i].vunit != sp->ext[i - 1].vunit)
+			drt->grp[drt->n_groups++].vunit = sp->ext[i].vunit;
+	return 0;
+}
+
+/**
+ * ssc_drt_free() - free a table state and the kept bytes of its copies
+ * @drt: the state from ssc_drt_init()
+ */
+void ssc_drt_free(struct ssc_drt *drt)
+{
+	u32 i;
+
+	for (i = 0; i < SSC_MAX_COPIES; i++) {
+		ssc_kfree(drt->copy[i].kept[0]);
+		ssc_kfree(drt->copy[i].kept[1]);
+	}
+	ssc_kfree(drt->grp);
+	ssc_kfree(drt->entries);
+	ssc_kfree(drt->next);
+	memset(drt, 0, sizeof(*drt));
+}
+
+/**
+ * ssc_drt_find() - the index of group @vunit
+ * @drt: the table state
+ * @vunit: the group's number
+ *
+ * Return: the index, or -ENOENT for a group that does not exist.
+ */
+int ssc_drt_find(const struct ssc_drt *drt, u64 vunit)
+{
+	u32 lo = 0, hi = drt->n_groups;
+
+	while (lo < hi) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (drt->grp[mid].vunit < vunit)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo < drt->n_groups && drt->grp[lo].vunit == vunit ? (int)lo :
+	       -ENOENT;
+}
+
+/**
+ * ssc_drt_cand() - is group @g a removal candidate (FR-033)
+ * @drt: the table state
+ * @g: the group's index
+ *
+ * Return: true when it is marked, has no write in flight, and a flush to
+ * every member completed after its last write.
+ */
+bool ssc_drt_cand(const struct ssc_drt *drt, u32 g)
+{
+	const struct ssc_drt_group *e = &drt->grp[g];
+
+	return e->marked && !e->inflight && !e->pending;
+}
+
+/**
+ * ssc_drt_want() - group @g is about to be written
+ * @drt: the table state
+ * @g: the group's index
+ *
+ * Return: 1 when a table write (SSC_DRT_MARK) must make the group durable
+ * in the table first (FR-030), 0 when it is marked already.
+ */
+int ssc_drt_want(struct ssc_drt *drt, u32 g)
+{
+	struct ssc_drt_group *e = &drt->grp[g];
+
+	/* a group a table write in progress removes counts as unmarked */
+	if (e->marked && !(drt->busy && !e->next))
+		return 0;
+	e->want = 1;
+	return 1;
+}
+
+static void drt_next_clear(struct ssc_drt *drt)
+{
+	u32 i;
+
+	for (i = 0; i < drt->n_groups; i++)
+		drt->grp[i].next = 0;
+}
+
+/**
+ * ssc_drt_select() - the entries of the next table write, in @drt->next
+ * @drt: the table state
+ * @mode: SSC_DRT_MARK: the marked groups and the wanted ones;
+ *	SSC_DRT_REMOVE: the marked groups that are not removal candidates
+ *	(FR-032, FR-033); SSC_DRT_CLEAR: none (FR-034)
+ *
+ * Entries are existing groups only, each once and sorted (FR-031). A set
+ * of one group gets the lowest other existing group added, or, in a space
+ * with a single group, that group again, so a table that is not clean
+ * has at least two entries. The caller builds the slots from @drt->next
+ * with ssc_drt_build() and reports the end with ssc_drt_done(); until
+ * then no other table write starts.
+ *
+ * Return: 0; -EBUSY while a table write is in progress, or for
+ * SSC_DRT_CLEAR while a group is wanted or is not a removal candidate;
+ * -EIO after a failure (FR-037); -EALREADY for SSC_DRT_MARK with nothing
+ * wanted; -EAGAIN for SSC_DRT_REMOVE that would not change the table
+ * (no candidate, or only one that FR-031 adds back); -ENOSPC for more
+ * than SSC_DRT_MAX entries (FR-032: remove candidates first).
+ */
+int ssc_drt_select(struct ssc_drt *drt, enum ssc_drt_mode mode)
+{
+	u32 i, n = 0, want = 0, cand = 0, other;
+	int ret;
+
+	if (drt->busy)
+		return -EBUSY;
+	if (drt->failed)
+		return -EIO;
+	if (mode != SSC_DRT_MARK && mode != SSC_DRT_REMOVE &&
+	    mode != SSC_DRT_CLEAR)
+		return -EINVAL;
+	for (i = 0; i < drt->n_groups; i++) {
+		struct ssc_drt_group *e = &drt->grp[i];
+		bool c = ssc_drt_cand(drt, i);
+
+		want += e->want;
+		cand += c;
+		switch (mode) {
+		case SSC_DRT_MARK:
+			e->next = e->marked || e->want;
+			break;
+		case SSC_DRT_REMOVE:
+			e->next = e->marked && !c;
+			break;
+		default:	/* SSC_DRT_CLEAR */
+			e->next = 0;
+			if (e->want || (e->marked && !c)) {
+				drt_next_clear(drt);
+				return -EBUSY;
+			}
+			break;
+		}
+		n += e->next;
+	}
+	ret = mode == SSC_DRT_MARK && !want ? -EALREADY :
+	      mode == SSC_DRT_REMOVE && !cand ? -EAGAIN :
+	      n > SSC_DRT_MAX ? -ENOSPC : 0;
+	if (ret) {
+		drt_next_clear(drt);
+		return ret;
+	}
+	/* FR-031: at least two entries in a table that is not clean */
+	if (n == 1 && drt->n_groups > 1) {
+		other = drt->grp[0].next ? 1 : 0;
+		drt->grp[other].next = 1;
+		n++;
+	}
+	/* a removal whose only candidate comes back as the added group */
+	for (i = 0; mode == SSC_DRT_REMOVE && i < drt->n_groups; i++)
+		if (drt->grp[i].next != drt->grp[i].marked)
+			break;
+	if (mode == SSC_DRT_REMOVE && i == drt->n_groups) {
+		drt_next_clear(drt);
+		return -EAGAIN;
+	}
+	drt->n_next = 0;
+	for (i = 0; i < drt->n_groups; i++)
+		if (drt->grp[i].next)
+			drt->next[drt->n_next++] = drt->grp[i].vunit;
+	if (drt->n_next == 1)
+		drt->next[drt->n_next++] = drt->next[0];
+	drt->busy = 1;
+	return 0;
+}
+
+/**
+ * ssc_drt_done() - the table write of ssc_drt_select() ended
+ * @drt: the table state
+ * @err: 0 when both slots on every copy are durable (FR-030), else the
+ *	error: the device then fails every further write (FR-037)
+ */
+void ssc_drt_done(struct ssc_drt *drt, int err)
+{
+	u32 i;
+
+	drt->busy = 0;
+	if (err) {
+		drt->failed = 1;
+		drt_next_clear(drt);
+		return;
+	}
+	for (i = 0; i < drt->n_groups; i++) {
+		struct ssc_drt_group *e = &drt->grp[i];
+
+		e->marked = e->next;
+		if (e->marked)
+			e->want = 0;
+		e->next = 0;
+	}
+	memcpy(drt->entries, drt->next, drt->n_next * sizeof(u64));
+	drt->n_entries = drt->n_next;
+}
+
+/**
+ * ssc_drt_write_begin() - a data write into group @g is issued
+ * @drt: the table state
+ * @g: the group's index
+ *
+ * Return: 0; -EAGAIN when the group is not durable in the table (FR-030:
+ * mark it first) or a table write in progress removes it; -EIO after a
+ * failure (FR-037).
+ */
+int ssc_drt_write_begin(struct ssc_drt *drt, u32 g)
+{
+	struct ssc_drt_group *e = &drt->grp[g];
+
+	if (drt->failed)
+		return -EIO;
+	if (!e->marked || (drt->busy && !e->next))
+		return -EAGAIN;
+	e->inflight++;
+	return 0;
+}
+
+/**
+ * ssc_drt_write_end() - a data write into group @g completed on every copy
+ * @drt: the table state
+ * @g: the group's index
+ * @err: its result; an error leaves the group marked for good (FR-036,
+ *	FR-037)
+ */
+void ssc_drt_write_end(struct ssc_drt *drt, u32 g, int err)
+{
+	struct ssc_drt_group *e = &drt->grp[g];
+
+	if (e->inflight)
+		e->inflight--;
+	e->pending = 1;
+	e->last_end = drt->fseq;
+	if (err) {
+		drt->failed = 1;
+		e->suspect = 1;
+	}
+}
+
+/**
+ * ssc_drt_set_suspect() - a failed request touched group @g (FR-084)
+ * @drt: the table state
+ * @g: the group's index
+ *
+ * Never cleared: the group's copies may differ for the rest of the
+ * instance's life, and every per-copy view read of it fails.
+ */
+void ssc_drt_set_suspect(struct ssc_drt *drt, u32 g)
+{
+	drt->grp[g].suspect = 1;
+}
+
+/**
+ * ssc_drt_suspect() - does a range overlap a suspect group (FR-084)
+ * @drt: the table state
+ * @sp: its space
+ * @off: byte offset in the space
+ * @len: length (0: no group)
+ *
+ * Return: true when any group of the range is suspect.
+ */
+bool ssc_drt_suspect(const struct ssc_drt *drt, const struct ssc_space *sp,
+		     u64 off, u64 len)
+{
+	u64 g, last;
+	int i;
+
+	if (!len || !drt->grp)
+		return false;
+	last = (off + len - 1) / sp->group_bytes;
+	for (g = off / sp->group_bytes; g <= last; g++) {
+		i = ssc_drt_find(drt, g * (sp->group_bytes / UNIT));
+		if (i >= 0 && drt->grp[i].suspect)
+			return true;
+	}
+	return false;
+}
+
+/**
+ * ssc_drt_n_suspect() - the number of suspect groups (FR-088)
+ * @drt: the table state
+ *
+ * Return: the count.
+ */
+u32 ssc_drt_n_suspect(const struct ssc_drt *drt)
+{
+	u32 i, n = 0;
+
+	for (i = 0; drt->grp && i < drt->n_groups; i++)
+		n += drt->grp[i].suspect;
+	return n;
+}
+
+/**
+ * ssc_drt_flush_begin() - a flush to every member starts
+ * @drt: the table state
+ *
+ * Return: the flush's number, for ssc_drt_flush_end().
+ */
+u64 ssc_drt_flush_begin(struct ssc_drt *drt)
+{
+	return ++drt->fseq;
+}
+
+/**
+ * ssc_drt_flush_end() - flush @id completed on every member
+ * @drt: the table state
+ * @id: the number ssc_drt_flush_begin() gave
+ * @err: its result
+ *
+ * Writes that completed before the flush started are durable now: their
+ * groups may become removal candidates (FR-033).
+ */
+void ssc_drt_flush_end(struct ssc_drt *drt, u64 id, int err)
+{
+	u32 i;
+
+	if (err) {
+		drt->failed = 1;
+		return;
+	}
+	for (i = 0; i < drt->n_groups; i++)
+		if (drt->grp[i].pending && drt->grp[i].last_end < id)
+			drt->grp[i].pending = 0;
+}
+
+/**
+ * ssc_read_copy() - read a range of one copy of a mirror (FR-080): the
+ *	bytes that copy holds at the places the read map gives (F-MAP-003,
+ *	F-MAP-004), without comparing copies; zeros for a thin space's
+ *	unallocated groups (F-MAP-002)
+ * @sp: a simple or mirror space without overlay
+ * @io: how to read its members
+ * @copy: the copy number
+ * @off: byte offset
+ * @buf: destination
+ * @len: length
+ * @err: message on failure
+ * @errlen: its size
+ *
+ * Return: 0; -EINVAL for a range outside the space, a space that is not
+ * a mirror, or a copy number no extent of the space has; -EIO when the
+ * copy's extent is missing, not in step or cannot be read.
+ */
+int ssc_read_copy(const struct ssc_space *sp, const struct ssc_io *io,
+		  u32 copy, u64 off, void *buf, size_t len, char *err,
+		  size_t errlen)
+{
+	u8 *dst = buf;
+	u32 i;
+
+	if (sp->res != SSC_MIRROR || sp->n_ov || copy >= sp->copies) {
+		fail(err, errlen, "no copy %u of this space", copy);
+		return -EINVAL;
+	}
+	if (off > sp->size || len > sp->size - off) {
+		fail(err, errlen, "read past the end");
+		return -EINVAL;
+	}
+	while (len) {
+		struct where w;
+		const struct ssc_extent *e = NULL;
+		u32 first;
+
+		locate(sp, off, len, &w);
+		first = group_of(sp, w.vunit);
+		for (i = first; i < sp->n_ext && sp->ext[i].vunit == w.vunit;
+		     i++)
+			if (sp->ext[i].column == w.col &&
+			    sp->ext[i].copy == copy) {
+				e = &sp->ext[i];
+				break;
+			}
+		if (first == sp->n_ext) {
+			if (!sp->thin) {
+				fail(err, errlen, "group unit %llu is not allocated",
+				     (unsigned long long)w.vunit);
+				return -EIO;
+			}
+			memset(dst, 0, w.n);
+		} else if (!e || e->member == SSC_NO_MEMBER ||
+			   e->state != SSC_IN_STEP ||
+			   io->read(io->ctx, e->member, e->off + w.coff, dst,
+				    w.n)) {
+			fail(err, errlen, "copy %u of group unit %llu cannot be read",
+			     copy, (unsigned long long)w.vunit);
+			return -EIO;
+		}
+		dst += w.n;
+		off += w.n;
+		len -= w.n;
+	}
+	return 0;
 }

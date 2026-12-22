@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH SSPACES-CHECK 8 2026-12-21 "linux-storage-spaces 1.0.3" "System Administration"
+.TH SSPACES-CHECK 8 2026-12-04 "linux-storage-spaces 2.0.0-beta1" "System Administration"
 .SH NAME
 sspaces-check \- check a Storage Spaces pool's metadata and redundancy
 .SH SYNOPSIS
@@ -24,11 +24,33 @@ virtual disk and of the internal spaces needed to read it (a parity
 space's write-back cache or journal, a mirror's dirty region table):
 every present mirror copy is compared, and every parity row is checked
 against its parity (both parities on dual parity spaces). A row that does
-not match is reported with its byte range in the virtual disk. A mirror's
-dirty region table is checked copy by copy instead: each copy's two
-slots must be valid (signature, count and checksum); copies that differ,
-as after a power cut during writes, are noted with the groups they mark,
-not reported as damage.
+not match is reported with its byte range in the virtual disk; for a
+mirror the finding also says, for each copy, whether it equals copy 0
+(compared over the first 16 MiB of the range), so a file system's
+offset (plus its partition start) can be matched to it and the copy to
+read through a per-copy view chosen
+.RB ( sspaces-export (8),
+.BR sspaces-setup (8),
+.BR \-\-copy-views ).
+.PP
+A mirror's dirty region table is reported slot by slot: for every copy of
+the table space, slot A and slot B, whether the slot is valid (or torn,
+or invalid by its count or CRC-32), its sequence, its count, the extent
+groups it marks, and whether Windows would take it (the valid slot with
+the higher sequence; "either" for equal sequences). The copies of the
+table may differ; that is reported per copy and is not damage. Marked
+groups and torn or invalid slots are a warning: the copies of those
+groups may differ until a read-write setup on Linux
+.RB ( "sspaces-setup \-\-read-write" " or " "sspaces-export \-\-read-write" )
+or Windows brings them in step. After a crash of a Linux writer, set the
+pool up read-write on Linux once before Windows uses it. An entry that
+names no extent group is an error: read-write is then refused, read-only
+use still works.
+.PP
+For every virtual disk a
+.B read-write verdict
+is reported as information: whether it may be written, or which
+requirement refuses it and why.
 .PP
 Where members are missing, the rows that need them are rebuilt from the
 remaining copies or parity and cannot all be checked; this is noted.
@@ -60,7 +82,8 @@ row that does not match its parity, a virtual disk that cannot be read.
 .TP
 .B warning
 a state to act on: a missing or stale member, an older database copy,
-extents not in step, dirty regions.
+extents not in step, marked groups or torn slots in a mirror's dirty
+region table.
 .TP
 .B unchecked
 something that could not be checked: a device that cannot be read, or

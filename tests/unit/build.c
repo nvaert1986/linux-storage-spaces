@@ -113,6 +113,22 @@ void bi_store_hdr(struct img *im, const uint8_t *pool, uint64_t seq)
 }
 
 /*
+ * set the store header's state (+0x30) and its two sequences (+0x38,
+ * +0x40, F-DB-001, F-DB-009), and recompute the CRC
+ */
+void bi_store_state(struct img *im, uint16_t state, uint64_t seq,
+		    uint64_t seq_next)
+{
+	uint8_t *h = im->buf + im->part + 0x1000;
+
+	put_be16(h + 0x30, state);
+	put_be64(h + 0x38, seq);
+	put_be64(h + 0x40, seq_next);
+	put_be32(h + 0x0C, 0);
+	put_be32(h + 0x0C, sspaces_crc32(0, h, 512));
+}
+
+/*
  * set the store header's slot count to @count, format every slot below it
  * that is still zero as a free slot, and recompute the CRC (F-DB-002)
  */
@@ -235,7 +251,8 @@ void guid_fill(uint8_t g[16], uint8_t seed)
 }
 
 /* a full pool record version 16 (F-DB-004, F-DB-011) with its tail */
-void bb_pool16(struct body *b, const uint8_t *pool, const char *name)
+void bb_pool16v(struct body *b, const uint8_t *pool, const char *name,
+		uint8_t version)
 {
 	int i;
 
@@ -246,7 +263,7 @@ void bb_pool16(struct body *b, const uint8_t *pool, const char *name)
 	bb_str(b, name);
 	bb_str(b, "");
 	bb_u16(b, 0);
-	bb_u8(b, 29);			/* pool version */
+	bb_u8(b, version);		/* pool version */
 	bb_log2(b, 9);
 	bb_log2(b, 12);
 	bb_u8(b, 70);
@@ -272,6 +289,12 @@ void bb_pool16(struct body *b, const uint8_t *pool, const char *name)
 		bb_varint(b, 0);
 		bb_log2(b, 18);
 	}
+}
+
+/* a pool record version 16 of pool version 29 (Server 2025) */
+void bb_pool16(struct body *b, const uint8_t *pool, const char *name)
+{
+	bb_pool16v(b, pool, name, 29);
 }
 
 /* a full drive record version 8 (F-DB-005, F-DB-011) */
@@ -344,11 +367,19 @@ void bb_space17(struct body *b, const struct sp17 *s)
 void bb_extent6(struct body *b, uint64_t owner, uint64_t vunit,
 		uint64_t column, uint64_t copy, uint64_t drive, uint64_t dunit)
 {
+	bb_extent6u(b, owner, vunit, column, copy, drive, dunit, 0);
+}
+
+/* the same with field 2, the extent's length in 256 MiB units (F-DB-007) */
+void bb_extent6u(struct body *b, uint64_t owner, uint64_t vunit,
+		 uint64_t column, uint64_t copy, uint64_t drive,
+		 uint64_t dunit, uint64_t units)
+{
 	b->n = 0;
 	bb_varint(b, 0);		/* an extent's record ID is 0 */
 	bb_varint(b, 1);
 	bb_u16(b, 0);
-	bb_varint(b, 0);
+	bb_varint(b, units);
 	bb_varint(b, owner);
 	bb_varint(b, vunit);
 	bb_varint(b, column);
@@ -390,6 +421,53 @@ void bb_tier5(struct body *b, uint64_t id, uint64_t parent)
 	bb_u16(b, 1);
 	bb_u64(b, 0);			/* the pair */
 	bb_u64(b, 1ULL << 30);
+}
+
+/*
+ * a tier record of version 4 or 5 (F-DB-008, F-DB-011) with @n pairs
+ * (start, length) from @pairs; every other field zero
+ */
+void bb_tier(struct body *b, int version, uint64_t id, uint64_t parent,
+	     const uint64_t *pairs, unsigned int n)
+{
+	/* the positions after the record ID, as F-DB-011's tables */
+	const char *enc = version == 4 ? "VGSS211V1111V1VVVVLVV4" :
+					 "VGSS211V11111V1VVVVLVV4";
+	unsigned int ppos = version == 4 ? 20 : 21, i;
+	uint8_t g[16];
+
+	guid_fill(g, 98);
+	b->n = 0;
+	bb_varint(b, id);
+	for (i = 0; enc[i]; i++) {
+		switch (enc[i]) {
+		case 'V':
+			bb_varint(b, i == ppos ? parent : 0);
+			break;
+		case 'G':
+			bb_guid(b, g);
+			break;
+		case 'S':
+			bb_str(b, "");
+			break;
+		case 'L':
+			bb_log2(b, 18);
+			break;
+		case '1':
+			bb_u8(b, 0);
+			break;
+		case '2':
+			bb_u16(b, 0);
+			break;
+		case '4':
+			bb_u16(b, 0);
+			bb_u16(b, (uint16_t)n);
+			break;
+		}
+	}
+	/* GUID count 0: no GUIDs in the tail, then the pairs */
+	for (i = 0; i < 2 * n; i++)
+		bb_u64(b, pairs[i]);
 }
 
 /*
@@ -574,4 +652,27 @@ size_t bi_cache(uint8_t *buf, const uint8_t *guid, uint32_t line,
 	}
 	memset(buf + 0x20000, fill, line);
 	return 0x20000 + line;
+}
+
+/*
+ * a dirty region table slot (FR-016, F-MAP-004) at byte @off of the image:
+ * @n entries from @e, sequence @seq, the CRC-32 over the first 0x18 + 8 x
+ * @n bytes; then @sig, when not NULL, over the signature (a torn slot,
+ * "SPACELOG")
+ */
+void bi_drt_slot(struct img *im, uint64_t off, const uint64_t *e, uint32_t n,
+		 uint64_t seq, const char *sig)
+{
+	uint8_t *s = im->buf + im->part + off;
+	uint32_t i;
+
+	memset(s, 0, 8192);
+	memcpy(s, "SPACEDRT", 8);
+	put_le64b(s + 0x08, seq);
+	put_le32b(s + 0x10, n);
+	for (i = 0; i < n; i++)
+		put_le64b(s + 0x18 + 8 * i, e[i]);
+	put_le32b(s + 0x14, sspaces_crc32(0, s, 0x18 + 8 * (size_t)n));
+	if (sig)
+		memcpy(s, sig, 8);
 }

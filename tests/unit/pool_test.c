@@ -10,6 +10,7 @@
 #include <time.h>
 #include "build.h"
 #include "sspaces.h"
+#include "sspaces_core.h"
 #include "test.h"
 
 #define PART_SIZE	(64 * 1024)
@@ -67,12 +68,22 @@ static void r_tier(uint64_t id, uint64_t parent)
 	R.ver[R.n++] = 5;
 }
 
+static void r_tier_p(int version, uint64_t id, uint64_t parent,
+		     const uint64_t *pairs, unsigned int n)
+{
+	bb_tier(&R.b[R.n], version, id, parent, pairs, n);
+	R.type[R.n] = 6;
+	R.ver[R.n++] = (uint8_t)version;
+}
+
 /* member @i of the pool: drive header, store header, every record */
+static size_t part_size = PART_SIZE;
+
 static void member(struct img *im, int i, uint64_t seq)
 {
 	int k;
 
-	bi_init(im, PART_SIZE, 0);
+	bi_init(im, part_size, 0);
 	bi_drive_hdr(im, 3, pool_g, drv[i], 1);
 	bi_store_hdr(im, pool_g, seq);
 	for (k = 0; k < R.n; k++)
@@ -300,6 +311,263 @@ static void test_mirror_parity(void)
 	sspaces_free(s);
 }
 
+/* spec 005 T002: tier records and child spaces (FR-011, FR-016) */
+static void tiers_of(int version)
+{
+	static const uint64_t one[] = { 0, UNIT };
+	static const uint64_t two[] = { 0, 1ULL << 30, 1ULL << 30, 4ULL << 30 };
+	struct sp17 u = sp(100, 2, 2, 1, UNIT);
+	struct sp17 t = sp(101, 6, 2, 1, UNIT);
+	struct sp17 j = sp(102, 3, 2, 1, UNIT);
+	const struct sspaces_pool *p;
+	struct sspaces_set *s;
+	unsigned int ch[4], n;
+
+	t.name = "";
+	t.parent = 100;
+	j.name = "";
+	j.parent = 100;
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&u);
+	r_space(&t);
+	r_space(&j);
+	r_tier_p(version, 200, 101, one, 1);
+	r_tier_p(version, 201, 100, two, 2);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 0, 0, 1, 1, 1);
+	r_extent(200, 0, 0, 0, 0, 2);
+	r_extent(200, 0, 0, 1, 1, 2);
+	r_extent(102, 0, 0, 0, 0, 3);
+	r_extent(102, 0, 0, 1, 1, 3);
+	s = scan_members(3);
+	CHECK(s && s->n_pools == 1 && !s->pools[0].error.code);
+	if (!s || s->n_pools != 1 || s->pools[0].error.code) {
+		if (s && s->n_pools == 1)
+			fprintf(stderr, "     (%s)\n", s->pools[0].error.msg);
+		sspaces_free(s);
+		return;
+	}
+	p = &s->pools[0];
+	CHECK(p->n_tiers == 2);
+	CHECK(p->tiers[0].id == 200 && p->tiers[0].version == version &&
+	      p->tiers[0].parent_id == 101 && p->tiers[0].parent == 1 &&
+	      p->tiers[0].n_pairs == 1 && p->tiers[0].pairs[0].start == 0 &&
+	      p->tiers[0].pairs[0].len == UNIT);
+	CHECK(p->tiers[1].id == 201 && p->tiers[1].parent == 0 &&
+	      p->tiers[1].n_pairs == 2 &&
+	      p->tiers[1].pairs[1].start == 1ULL << 30 &&
+	      p->tiers[1].pairs[1].len == 4ULL << 30);
+	/* the table space through its tier, the other child directly */
+	CHECK(p->spaces[1].n_extents == 2 && p->spaces[2].n_extents == 2);
+	n = sspaces_space_children(p, 0, ch, 4);
+	CHECK(n == 2 && ch[0] == 1 && ch[1] == 2);
+	CHECK(p->spaces[ch[0]].kind == 6 && p->spaces[ch[1]].kind == 3);
+	CHECK(sspaces_space_children(p, 0, ch, 1) == 2 && ch[0] == 1);
+	CHECK(sspaces_space_children(p, 1, ch, 4) == 0);
+	CHECK(sspaces_space_children(p, 2, ch, 4) == 0);
+	sspaces_free(s);
+}
+
+/* F-DB-008: template tiers (parent 0) are ignored; tiered spaces refused */
+static void test_template_tiers(void)
+{
+	static const uint64_t one[] = { 0, 1ULL << 30 };
+	const struct sspaces_space *v;
+	struct sspaces_set *s;
+	struct sp17 u = sp(100, 2, 1, 1, UNIT);
+
+	r_reset();
+	r_drive(0);
+	r_space(&u);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_tier_p(5, 7, 0, NULL, 0);
+	r_tier_p(5, 8, 0, NULL, 0);
+	s = scan_members(1);
+	v = user_space(s);
+	CHECK(v && v->n_extents == 1);
+	if (v)
+		CHECK(s->pools[0].n_tiers == 0);
+	sspaces_free(s);
+	r_tier_p(4, 9, 0, NULL, 0);
+	CHECK(scan_err(1) == 0);
+	/* a space owned through two tiers: refused by name */
+	r_tier_p(5, 19, 100, one, 1);
+	r_tier_p(5, 20, 100, one, 1);
+	CHECK(scan_err(1) == -EOPNOTSUPP);
+}
+
+static void test_tiers(void)
+{
+	static const uint64_t one[] = { 0, UNIT };
+	struct sp17 u = sp(100, 2, 1, 1, UNIT);
+
+	tiers_of(4);
+	tiers_of(5);
+	/* a pair count beyond the body refuses the record */
+	r_reset();
+	r_drive(0);
+	r_space(&u);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_tier_p(5, 200, 100, one, 1);
+	CHECK(scan_err(1) == 0);
+	R.b[R.n - 1].n -= 8;
+	CHECK(scan_err(1) == -EINVAL);
+}
+
+/*
+ * spec 005 T007: a two-way mirror (groups 0 and 1) with a table space of
+ * one 256 MiB extent per copy at drive unit 0 of members 0 and 1; the
+ * images hold the data area up to that extent's end
+ */
+#define DRT_PART	((512ULL << 20) + UNIT)
+#define DRT_A		(512ULL << 20)
+#define DRT_B		(DRT_A + UNIT - SSC_DRT_SLOT)
+
+static struct img drt_im[2];
+
+static void drt_pool(void)
+{
+	struct sp17 u = sp(100, 2, 2, 1, 2 * UNIT);
+	struct sp17 t = sp(101, 3, 2, 1, UNIT);
+
+	t.name = "";
+	t.parent = 100;
+	r_reset();
+	r_drive(0);
+	r_drive(1);
+	r_space(&u);
+	r_space(&t);
+	r_extent(100, 0, 0, 0, 0, 1);
+	r_extent(100, 0, 0, 1, 1, 1);
+	r_extent(100, 1, 0, 0, 0, 2);
+	r_extent(100, 1, 0, 1, 1, 2);
+	r_extent(101, 0, 0, 0, 0, 0);
+	r_extent(101, 0, 0, 1, 1, 0);
+	part_size = DRT_PART;
+	member(&drt_im[0], 0, 5);
+	member(&drt_im[1], 1, 5);
+	part_size = PART_SIZE;
+}
+
+/* slot @slot of copy @copy: @n entries, sequence @seq */
+static void drt_put(int copy, int slot, const u64 *e, u32 n, u64 seq,
+		    const u8 *kept)
+{
+	u8 *s = drt_im[copy].buf + (slot ? DRT_B : DRT_A);
+	u32 crc;
+
+	CHECK(ssc_drt_build(s, e, n, kept) == 0);
+	if (!seq)
+		return;
+	memcpy(s + 8, &seq, 8);	/* little-endian host */
+	memset(s + 0x14, 0, 4);
+	crc = sspaces_crc32(0, s, SSC_DRT_HDR + 8 * (size_t)n);
+	memcpy(s + 0x14, &crc, 4);
+}
+
+static int drt_read(unsigned int n_members, struct sspaces_drt *d,
+		    struct sspaces_set **out)
+{
+	const uint8_t *bufs[2] = { drt_im[0].buf, drt_im[1].buf };
+	size_t lens[2] = { drt_im[0].size, drt_im[1].size };
+	struct sspaces_err err;
+	struct sspaces_set *s;
+	int ret;
+
+	s = sspaces_scan_mem(bufs, lens, n_members, &err);
+	*out = s;
+	if (!s || s->n_pools != 1 || s->pools[0].error.code)
+		return -100;
+	ret = sspaces_drt_read(s, 0, 0, 1, d, &err);
+	if (ret)
+		fprintf(stderr, "     (%s)\n", err.msg);
+	return ret;
+}
+
+static void test_drt_slots(void)
+{
+	static u8 kept[SSC_DRT_KEPT];
+	static const u64 e01[] = { 0, 1 }, e11[] = { 1, 1 }, e17[] = { 1, 7 };
+	struct sspaces_drt d;
+	struct sspaces_set *s;
+	unsigned int i;
+
+	drt_pool();
+	/* clean: count 0, sequence 0 everywhere */
+	for (i = 0; i < 4; i++)
+		drt_put(i / 2, i % 2, NULL, 0, 0, NULL);
+	CHECK(drt_read(2, &d, &s) == 0);
+	CHECK(d.n_slots == 4 && !d.n_invalid && !d.n_unknown && !d.n_union);
+	for (i = 0; i < d.n_slots; i++)
+		CHECK(d.slots[i].why == SSPACES_DRT_VALID &&
+		      d.slots[i].copy == i / 2 && d.slots[i].slot == i % 2 &&
+		      d.slots[i].member == (int)(i / 2) &&
+		      d.slots[i].count == 0 && d.slots[i].picked == -1);
+	CHECK(d.slots[1].off == DRT_B);
+	sspaces_drt_free(&d);
+	sspaces_free(s);
+
+	/* marks: the union over both slots of both copies; the picks */
+	for (i = 0; i < sizeof(kept); i++)
+		kept[i] = (u8)(i ^ 0x5C);
+	drt_put(0, 0, e01, 2, 0, kept);
+	drt_put(0, 1, e01, 2, 0, NULL);
+	drt_put(1, 0, e11, 2, 5, NULL);
+	drt_put(1, 1, NULL, 0, 3, NULL);
+	CHECK(drt_read(2, &d, &s) == 0);
+	CHECK(d.n_union == 2 && d.uni[0] == 0 && d.uni[1] == 1);
+	CHECK(!d.n_invalid && !d.n_unknown);
+	CHECK(d.slots[0].picked == -1 && d.slots[1].picked == -1);
+	CHECK(d.slots[2].picked == 1 && d.slots[2].seq == 5 &&
+	      d.slots[3].picked == 0 && d.slots[3].seq == 3);
+	CHECK(d.slots[2].count == 2 && d.slots[2].entries[0] == 1 &&
+	      d.slots[2].entries[1] == 1);
+	/* the bytes after the entries as read (FR-035) */
+	CHECK(d.slots[0].kept && !memcmp(d.slots[0].kept + 16, kept + 16,
+					 SSC_DRT_KEPT - 16));
+	sspaces_drt_free(&d);
+	sspaces_free(s);
+
+	/* torn, wrong CRC, count above 1021; an entry naming no group */
+	drt_im[1].buf[DRT_B] = 0;
+	drt_im[0].buf[DRT_B + SSC_DRT_HDR] ^= 1;
+	CHECK(drt_read(2, &d, &s) == 0);
+	CHECK(d.n_invalid == 2 && d.slots[3].why == SSPACES_DRT_NO_SIG &&
+	      d.slots[1].why == SSPACES_DRT_CRC);
+	CHECK(d.slots[2].picked == 1 && d.slots[0].picked == 1);
+	CHECK(d.n_union == 2);
+	sspaces_drt_free(&d);
+	sspaces_free(s);
+	drt_put(0, 1, e17, 2, 0, NULL);
+	memcpy(drt_im[1].buf + DRT_B, "SPACEDRT", 8);
+	drt_im[1].buf[DRT_B + 0x10] = 0xFE;	/* count 1022 */
+	drt_im[1].buf[DRT_B + 0x11] = 0x03;
+	CHECK(drt_read(2, &d, &s) == 0);
+	CHECK(d.slots[3].why == SSPACES_DRT_COUNT && d.slots[3].count == 1022);
+	CHECK(d.slots[1].why == SSPACES_DRT_VALID &&
+	      d.slots[1].n_unknown == 1 && d.n_unknown == 1);
+	CHECK(d.n_union == 2 && d.uni[0] == 0 && d.uni[1] == 1);
+	sspaces_drt_free(&d);
+	sspaces_free(s);
+
+	/* member 1 missing: its slots are unread */
+	CHECK(drt_read(1, &d, &s) == 0);
+	CHECK(d.n_slots == 4 && d.slots[2].why == SSPACES_DRT_UNREAD &&
+	      d.slots[3].member == -1 && d.n_invalid == 2 &&
+	      d.slots[0].why == SSPACES_DRT_VALID);
+	sspaces_drt_free(&d);
+	/* not a mirror and its table space */
+	CHECK(sspaces_drt_read(s, 0, 1, 0, &d, &s->pools[0].error) ==
+	      -EINVAL);
+	s->pools[0].error.code = 0;
+	CHECK(sspaces_drt_read(s, 0, 0, 0, &d, NULL) == -EINVAL);
+	sspaces_free(s);
+	bi_free(&drt_im[0]);
+	bi_free(&drt_im[1]);
+}
+
 static void test_tier_thin(void)
 {
 	const struct sspaces_space *v;
@@ -391,33 +659,6 @@ static void test_refused_empty(void)
 	R.type[R.n] = 1;
 	R.ver[R.n++] = 16;
 	refused_empty();
-}
-
-/* F-DB-008: template tiers (parent 0) are ignored; tiered spaces refused */
-static void test_template_tiers(void)
-{
-	const struct sspaces_space *v;
-	struct sspaces_set *s;
-	struct sp17 u = sp(100, 2, 1, 1, UNIT);
-
-	r_reset();
-	r_drive(0);
-	r_space(&u);
-	r_extent(100, 0, 0, 0, 0, 1);
-	r_tier(7, 0);
-	r_tier(8, 0);
-	s = scan_members(1);
-	v = user_space(s);
-	CHECK(v && v->n_extents == 1);
-	sspaces_free(s);
-	/* an extent naming a template: no owner */
-	r_extent(7, 1, 0, 0, 1, 1);
-	CHECK(scan_err(1) == -EINVAL);
-	R.n--;
-	/* a space owned through two tiers: refused by name */
-	r_tier(19, 100);
-	r_tier(20, 100);
-	CHECK(scan_err(1) == -EOPNOTSUPP);
 }
 
 static void test_refusals(void)
@@ -595,7 +836,9 @@ int main(void)
 	RUN(test_simple);
 	RUN(test_mirror_parity);
 	RUN(test_tier_thin);
+	RUN(test_tiers);
 	RUN(test_template_tiers);
+	RUN(test_drt_slots);
 	RUN(test_refusals);
 	RUN(test_refused_empty);
 	RUN(test_members);

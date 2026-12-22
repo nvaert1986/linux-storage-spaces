@@ -366,6 +366,7 @@ static int extent_record(struct sspaces_pool *p, const struct ss_fields *f,
 	e->copy = (u32)f->k[SS_K_COPY].v;
 	e->drive = (unsigned int)(d - p->drives);
 	e->dunit = dunit;
+	e->units = f->k[SS_K_LENGTH].v;
 	used[*n_used].drive = e->drive;
 	used[*n_used].start = dunit;
 	used[*n_used].units = s->col_extent / SSPACES_UNIT;
@@ -595,6 +596,29 @@ static int finish_space(struct sspaces_pool *p, struct sspaces_space *s)
 	return 0;
 }
 
+/* a tier record (F-DB-008): its ID, parent and the pairs of its tail */
+static int tier_record(struct sspaces_pool *p, const struct sspaces_record *r,
+		       const struct ss_fields *f)
+{
+	struct sspaces_tier *t = &p->tiers[p->n_tiers];
+	unsigned int i;
+
+	t->id = f->id;
+	t->version = r->version;
+	t->parent_id = f->k[SS_K_PARENT].v;
+	t->parent = -1;
+	t->pairs = calloc(f->n_pairs + 1, sizeof(*t->pairs));
+	if (!t->pairs)
+		return -ENOMEM;
+	for (i = 0; i < f->n_pairs; i++) {
+		t->pairs[i].start = get_be64(f->pairs + 16 * i);
+		t->pairs[i].len = get_be64(f->pairs + 16 * i + 8);
+	}
+	t->n_pairs = f->n_pairs;
+	p->n_tiers++;
+	return 0;
+}
+
 /**
  * ss_pool_build() - the pool model from the chosen copy's records
  * @p: the pool; on a refusal its @error is set
@@ -629,6 +653,7 @@ int ss_pool_build(struct sspaces_pool *p)
 		       0);
 		goto out;
 	}
+	p->tiers = calloc(n[SS_REC_TIER] + 1, sizeof(*p->tiers));
 	p->drives = calloc(n[SS_REC_DRIVE] + 1, sizeof(*p->drives));
 	p->spaces = calloc(n[SS_REC_SPACE] + 1, sizeof(*p->spaces));
 	parents = calloc(n[SS_REC_SPACE] + 1, sizeof(*parents));
@@ -637,7 +662,8 @@ int ss_pool_build(struct sspaces_pool *p)
 	six = calloc(n[SS_REC_SPACE] + 1, sizeof(*six));
 	dix = calloc(n[SS_REC_DRIVE] + 1, sizeof(*dix));
 	dg = calloc(n[SS_REC_DRIVE] + 1, sizeof(*dg));
-	if (!p->drives || !p->spaces || !parents || !tiers || !used || !six ||
+	if (!p->tiers || !p->drives || !p->spaces || !parents || !tiers ||
+	    !used || !six ||
 	    !dix || !dg) {
 		ret = -ENOMEM;
 		goto out;
@@ -673,6 +699,7 @@ int ss_pool_build(struct sspaces_pool *p)
 			tiers[n_tiers].id = f.id;
 			tiers[n_tiers].ord = n_tiers;
 			tiers[n_tiers++].parent = f.k[SS_K_PARENT].v;
+			ret = tier_record(p, r, &f);
 			break;
 		}
 	}
@@ -726,18 +753,21 @@ int ss_pool_build(struct sspaces_pool *p)
 			       tiers[i].id);
 			goto out;
 		}
+	for (i = 0; i < p->n_tiers; i++)
+		p->tiers[i].parent = id_ix_find(six, p->n_spaces,
+						p->tiers[i].parent_id);
 	/*
 	 * a space owned through more than one tier is a tiered space whose
-	 * read path is open (F-DB-008, Q-016): refused by name
+	 * read path is open (F-DB-008, Q-016): refused as before, by name
 	 */
-	for (i = 0; i < n_tiers; i++) {
+	for (i = 0; i < p->n_tiers; i++) {
 		unsigned int j;
 
-		for (j = i + 1; j < n_tiers; j++)
-			if (tiers[j].parent == tiers[i].parent) {
+		for (j = i + 1; j < p->n_tiers; j++)
+			if (p->tiers[j].parent == p->tiers[i].parent) {
 				refuse(p, -EOPNOTSUPP,
 				       "space with storage tiers (Q-016, its read path is open)",
-				       tiers[i].parent);
+				       p->tiers[i].parent_id);
 				goto out;
 			}
 	}
@@ -829,12 +859,46 @@ void ss_pool_clear(struct sspaces_pool *p)
 		free(p->spaces[i].name);
 		free(p->spaces[i].extents);
 	}
+	for (i = 0; p->tiers && i < p->n_tiers; i++)
+		free(p->tiers[i].pairs);
 	free(p->drives);
 	free(p->spaces);
+	free(p->tiers);
 	free(p->name);
 	p->drives = NULL;
 	p->spaces = NULL;
+	p->tiers = NULL;
 	p->name = NULL;
 	p->n_drives = 0;
 	p->n_spaces = 0;
+	p->n_tiers = 0;
+}
+
+/**
+ * sspaces_space_children() - the internal spaces that serve a space
+ * @p: the pool
+ * @space: index of the space in @p->spaces
+ * @out: indices of its child spaces (the spaces whose parent field names
+ *	it, F-DB-006), in record order; each child's kind is its @kind
+ *	(F-MAP-009, F-MAP-015)
+ * @max: room in @out
+ *
+ * Return: the number of child spaces (more than @max when @out is short;
+ * then only the first @max are stored).
+ */
+unsigned int sspaces_space_children(const struct sspaces_pool *p,
+				    unsigned int space, unsigned int *out,
+				    unsigned int max)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < p->n_spaces; i++) {
+		if (p->spaces[i].parent < 0 ||
+		    (unsigned int)p->spaces[i].parent != space)
+			continue;
+		if (n < max)
+			out[n] = i;
+		n++;
+	}
+	return n;
 }

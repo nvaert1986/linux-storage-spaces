@@ -148,6 +148,8 @@ int ss_store_parse(const u8 *buf, const u8 pool_guid[SSPACES_GUID_LEN],
 			       "store slot count %u (capacity %u)", st->count,
 			       st->capacity);
 	st->seq = get_be64(buf + 0x38);
+	st->seq_next = get_be64(buf + 0x40);
+	st->state = get_be16(buf + 0x30);
 	st->time = get_be64(buf + 0x48);
 	return 0;
 }

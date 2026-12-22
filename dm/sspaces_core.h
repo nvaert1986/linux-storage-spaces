@@ -16,6 +16,8 @@
 #include "sspaces_env.h"
 
 #define SSC_TABLE_VERSION	1
+#define SSC_TABLE_VERSION_RW	2	/* read-write (spec 005, FR-062) */
+#define SSC_ID_LEN		16	/* the instance id: 128 bits, 32 hex */
 #define SSC_MAX_MEMBERS		64
 #define SSC_MAX_COLUMNS		64
 #define SSC_MAX_COPIES		3
@@ -78,6 +80,8 @@ struct ssc_ov {
 
 #define SSC_NO_TAILS	0xFFFFFFFFU
 
+struct ssc_drt_copy;
+
 /**
  * struct ssc_space - a validated table: one space's layout
  * @res: enum ssc_res
@@ -97,6 +101,13 @@ struct ssc_ov {
  * @ov: the overlay
  * @n_tails: tail pairs (two bytes each)
  * @tails: the journal's restored tail bytes
+ * @version: the table version (1 read-only, 2 read-write)
+ * @lss: version 2: the pool's logical sector size, 512 or 4096 (FR-019);
+ *	every write and table slot is whole sectors of it
+ * @id: version 2: the instance id the per-copy views name (FR-062)
+ * @n_drt: version 2 mirror: copies of the dirty region table space
+ * @drt: version 2 mirror: per copy its member, slot offsets and kept
+ *	bytes (struct ssc_drt_copy)
  */
 struct ssc_space {
 	u32 res;
@@ -116,6 +127,11 @@ struct ssc_space {
 	struct ssc_ov *ov;
 	u32 n_tails;
 	u8 *tails;
+	u32 version;
+	u32 lss;
+	u8 id[SSC_ID_LEN];
+	u32 n_drt;
+	struct ssc_drt_copy *drt;
 };
 
 /**
@@ -150,6 +166,142 @@ struct ssc_scratch {
 	bool row_ok;
 };
 
+/* --- writes (spec 005) --- */
+
+/**
+ * struct ssc_wpiece - one piece of a write, from ssc_write_plan()
+ * @vunit: virtual unit (256 MiB) of the piece's extent group
+ * @column: column
+ * @copy: copy number of the extent
+ * @member: member index
+ * @off: byte offset on the member
+ * @len: length in bytes (at most one interleave)
+ * @boff: offset of the piece's bytes in the caller's buffer
+ */
+struct ssc_wpiece {
+	u64 vunit;
+	u32 column;
+	u32 copy;
+	u32 member;
+	u64 off;
+	u32 len;
+	u64 boff;
+};
+
+u64 ssc_write_plan_max(const struct ssc_space *sp, size_t len);
+int ssc_write_plan(const struct ssc_space *sp, u64 off, size_t len,
+		   struct ssc_wpiece *pc, u32 max, u32 *n, char *err,
+		   size_t errlen);
+
+/*
+ * The dirty region table of a mirror (FR-016, F-MAP-004, F-MAP-015): two
+ * 8 KiB slots per copy of the table space, each "SPACEDRT", a u64
+ * sequence, a u32 count, a u32 CRC-32 (zlib) of the first 0x18 + 8 x count
+ * bytes with the CRC field zero, then count u64 entries (extent group
+ * numbers, in 256 MiB units); every field little-endian.
+ */
+#define SSC_DRT_SLOT		8192U
+#define SSC_DRT_HDR		0x18U
+#define SSC_DRT_KEPT		(SSC_DRT_SLOT - SSC_DRT_HDR)
+#define SSC_DRT_MAX		1021U
+/* plan decision 5 (b): candidates are removed after this idle time */
+#define SSC_DRT_IDLE_MS		5000U
+
+/**
+ * struct ssc_drt_copy - one copy of the table space
+ * @member: member index
+ * @slot: byte offsets of slot A and slot B on the member
+ * @kept: per slot the SSC_DRT_KEPT bytes after the header as found at
+ *	setup (FR-035), or NULL for zeros; freed by ssc_drt_free()
+ */
+struct ssc_drt_copy {
+	u32 member;
+	u64 slot[2];
+	u8 *kept[2];
+};
+
+/**
+ * struct ssc_drt_group - the table state of one existing extent group
+ * @vunit: the group's number (its virtual unit), the value of an entry
+ * @last_end: the drt's flush count when the group's last write completed
+ * @inflight: writes into the group issued and not yet completed
+ * @marked: the group is in the durable table (both slots, every copy)
+ * @want: the group must be marked before a write may be issued to it
+ * @pending: a completed write that no completed flush covers yet
+ * @next: the group is in the table being written
+ * @suspect: a request that touched the group failed: its copies may
+ *	differ for the rest of the instance's life (FR-084)
+ */
+struct ssc_drt_group {
+	u64 vunit;
+	u64 last_end;
+	u32 inflight;
+	u8 marked;
+	u8 want;
+	u8 pending;
+	u8 next;
+	u8 suspect;
+};
+
+/**
+ * struct ssc_drt - the dirty region table of one mirror space
+ * @n_copies: copies of the table space (the mirror's copies)
+ * @copy: the copies
+ * @n_groups: existing extent groups (at most SSC_DRT_MAX, FR-017)
+ * @grp: the groups, sorted by number
+ * @n_entries: entries of the durable table
+ * @entries: the durable table's entries
+ * @n_next: entries of the table being written
+ * @next: the entries of the table being written (from ssc_drt_select())
+ * @fseq: flushes started
+ * @busy: a table write is in progress (one at a time)
+ * @failed: a write or table write failed: no more writes, the table is
+ *	never cleared by this instance (FR-037)
+ */
+struct ssc_drt {
+	u32 n_copies;
+	struct ssc_drt_copy copy[SSC_MAX_COPIES];
+	u32 n_groups;
+	struct ssc_drt_group *grp;
+	u32 n_entries;
+	u64 *entries;
+	u32 n_next;
+	u64 *next;
+	u64 fseq;
+	u32 busy;
+	u32 failed;
+};
+
+/* what ssc_drt_select() puts in the next table */
+enum ssc_drt_mode {
+	SSC_DRT_MARK = 1,	/* the marked groups and the wanted ones */
+	SSC_DRT_REMOVE = 2,	/* the marked groups minus the candidates */
+	SSC_DRT_CLEAR = 3,	/* nothing: the clean table (FR-034) */
+};
+
+u32 ssc_crc32(const void *buf, size_t len);
+int ssc_drt_build(u8 *slot, const u64 *entries, u32 n, const u8 *kept);
+int ssc_drt_init(struct ssc_drt *drt, const struct ssc_space *sp);
+void ssc_drt_free(struct ssc_drt *drt);
+int ssc_drt_find(const struct ssc_drt *drt, u64 vunit);
+int ssc_drt_want(struct ssc_drt *drt, u32 g);
+int ssc_drt_select(struct ssc_drt *drt, enum ssc_drt_mode mode);
+void ssc_drt_done(struct ssc_drt *drt, int err);
+int ssc_drt_write_begin(struct ssc_drt *drt, u32 g);
+void ssc_drt_write_end(struct ssc_drt *drt, u32 g, int err);
+u64 ssc_drt_flush_begin(struct ssc_drt *drt);
+void ssc_drt_flush_end(struct ssc_drt *drt, u64 id, int err);
+bool ssc_drt_cand(const struct ssc_drt *drt, u32 g);
+void ssc_drt_set_suspect(struct ssc_drt *drt, u32 g);
+bool ssc_drt_suspect(const struct ssc_drt *drt, const struct ssc_space *sp,
+		     u64 off, u64 len);
+u32 ssc_drt_n_suspect(const struct ssc_drt *drt);
+int ssc_read_copy(const struct ssc_space *sp, const struct ssc_io *io,
+		  u32 copy, u64 off, void *buf, size_t len, char *err,
+		  size_t errlen);
+
+int ssc_parse_copy(unsigned int argc, char **argv, u8 id[SSC_ID_LEN],
+		   u32 *copy, char *err, size_t errlen);
 int ssc_parse(struct ssc_space *sp, unsigned int argc, char **argv,
 	      char *err, size_t errlen);
 void ssc_free(struct ssc_space *sp);

@@ -116,12 +116,60 @@ struct bad_run {
 	char msg[SSPACES_MSG_LEN];
 };
 
+/* per-copy readers of a mirror, for FR-088's agreement per copy */
+static struct sspaces_reader *copy_r[SSPACES_MAX_COPIES];
+static unsigned int n_copy_r;
+
+#define AGREE_MAX	(16ULL << 20)	/* compared per run, from its start */
+#define AGREE_CHUNK	(64U << 10)
+
+/*
+ * FR-088: for a run whose copies differ, whether each copy equals copy 0
+ * (its first AGREE_MAX bytes), appended to @out
+ */
+static void agreement(const struct bad_run *b, char *out, size_t n)
+{
+	static u8 a[AGREE_CHUNK], x[AGREE_CHUNK];
+	struct sspaces_err e;
+	size_t at = 0;
+	unsigned int cp;
+	u64 o, end = b->off + (b->len < AGREE_MAX ? b->len : AGREE_MAX);
+
+	out[0] = 0;
+	for (cp = 1; cp < n_copy_r && at < n; cp++) {
+		const char *how = "equals copy 0";
+
+		for (o = b->off; o < end; o += AGREE_CHUNK) {
+			size_t k = end - o < AGREE_CHUNK ? (size_t)(end - o) :
+				   AGREE_CHUNK;
+
+			if (sspaces_read(copy_r[0], o, a, k, &e) ||
+			    sspaces_read(copy_r[cp], o, x, k, &e)) {
+				how = "could not be compared";
+				break;
+			}
+			if (memcmp(a, x, k)) {
+				how = "differs from copy 0";
+				break;
+			}
+		}
+		at += (size_t)snprintf(out + at, n - at, "%scopy %u %s",
+				       cp == 1 ? " (" : ", ", cp, how);
+	}
+	if (at && at < n)
+		snprintf(out + at, n - at, ")");
+}
+
 static void flush_run(struct ctx *c, struct bad_run *b, unsigned int pi,
 		      unsigned int si)
 {
+	char agree[160] = "";
+
+	if (b->len && b->sev == SSPACES_ERROR && n_copy_r > 1)
+		agreement(b, agree, sizeof(agree));
 	if (b->len)
-		report(c, b->sev, (int)pi, (int)si, -1, b->off, b->len, "%s",
-		       b->msg);
+		report(c, b->sev, (int)pi, (int)si, -1, b->off, b->len,
+		       "%s%s", b->msg, agree);
 	b->len = 0;
 }
 
@@ -198,103 +246,118 @@ static void check_rows(struct ctx *c, struct sspaces_reader *r,
 	free(buf);
 }
 
-#define TABLE_COPIES	3	/* a mirror has two or three copies */
-
-/* "count N (groups a b ...)" of one slot, into @b */
-static void slot_text(char *b, size_t n, const struct ss_drt_slot *x)
+/* a dirty region table space: the child of kind 3 or 6 of a mirror */
+static bool is_table(const struct sspaces_pool *p, unsigned int i)
 {
-	size_t at;
-	unsigned int k;
+	const struct sspaces_space *x = &p->spaces[i];
 
-	if (!x->valid) {
-		snprintf(b, n, "not valid");
-		return;
-	}
-	at = (size_t)snprintf(b, n, "count %u", x->count);
-	for (k = 0; k < x->count && k < SS_DRT_SHOWN && at < n; k++)
-		at += (size_t)snprintf(b + at, n - at, "%s%llu",
-				       k ? " " : " (groups ",
-				       (unsigned long long)x->groups[k]);
-	if (x->count && at < n)
-		snprintf(b + at, n - at, "%s)",
-			 x->count > SS_DRT_SHOWN ? " ..." : "");
+	return x->parent >= 0 && (x->kind == 3 || x->kind == 6) &&
+	       p->spaces[x->parent].resiliency == SSPACES_MIRROR;
 }
 
+static const char *const why_name[] = {
+	"valid", "torn or not a table (no SPACEDRT)", "invalid (count above 1021)",
+	"invalid (CRC-32 wrong)", "not read (member missing or outside it)",
+};
+
 /*
- * 1.0.3: a mirror's dirty region table space is checked copy by copy,
- * not row by row through the compared read: after a power cut its copies
- * may differ (F-MAP-004), which is not damage. Each copy's two slots:
- * signature, count and CRC (a slot failing them: a warning); copies that
- * differ: a note naming each copy's marks and the marked groups.
+ * spec 005 FR-042, FR-043: every slot of every copy of a mirror's table,
+ * on its own; marks and bad slots with the advice
  */
 static void check_table(struct ctx *c, const struct sspaces_set *set,
 			const struct sspaces_pool *p, unsigned int pi,
 			unsigned int si)
 {
 	const struct sspaces_space *s = &p->spaces[si];
-	const char *name = p->spaces[s->parent].name;
-	struct ss_drt_slot slot[TABLE_COPIES][2], *first = NULL;
-	char a[160], b[160], uni[200];
-	bool ok[TABLE_COPIES] = { false }, differ = false;
-	unsigned int k, n, i, j, copies = s->copies, n_g = 0;
-	u64 g[2 * TABLE_COPIES * SS_DRT_SHOWN];
-	size_t at = 0;
+	struct sspaces_drt d;
 	struct sspaces_err err;
+	unsigned int i, k, n = 0, t = 0, torn = 0;
+	char list[160];
 
-	if (copies > TABLE_COPIES)
-		copies = TABLE_COPIES;
-	for (k = 0; k < copies; k++) {
-		if (ss_drt_read_copy(set, pi, si, (int)k, slot[k], &err))
-			continue;	/* a missing member: reported already */
-		ok[k] = true;
-		for (n = 0; n < 2; n++)
-			if (!slot[k][n].valid)
-				report(c, SSPACES_WARNING, (int)pi, (int)si, -1,
-				       0, 0,
-				       "space %s: dirty region table copy %u slot %c is not valid (signature, count or CRC)",
-				       name, k, n ? 'B' : 'A');
-		if (!first)
-			first = slot[k];
-		else if (memcmp(first, slot[k], sizeof(slot[k])))
-			differ = true;
-	}
-	if (!differ)
-		return;
-	for (k = 0; k < copies; k++) {
-		if (!ok[k])
-			continue;
-		slot_text(a, sizeof(a), &slot[k][0]);
-		slot_text(b, sizeof(b), &slot[k][1]);
-		report(c, SSPACES_INFO, (int)pi, (int)si, -1, 0, 0,
-		       "space %s: dirty region table copy %u: slot A %s, slot B %s",
-		       name, k, a, b);
-		/* the marked groups of every valid slot, each once */
-		for (n = 0; n < 2; n++) {
-			const struct ss_drt_slot *x = &slot[k][n];
-
-			for (i = 0; x->valid && i < x->count &&
-			     i < SS_DRT_SHOWN; i++) {
-				for (j = 0; j < n_g && g[j] != x->groups[i]; j++)
-					;
-				if (j == n_g)
-					g[n_g++] = x->groups[i];
-			}
+	for (i = 0; i < p->n_spaces; i++)
+		if (is_table(p, i) && p->spaces[i].parent == (int)si) {
+			t = i;
+			n++;
 		}
+	if (n != 1) {
+		report(c, SSPACES_UNCHECKED, (int)pi, (int)si, -1, 0, 0,
+		       "space %s: %s", s->name, n ? "more than one dirty region table" :
+		       "mirror without a dirty region table");
+		return;
 	}
-	uni[0] = 0;
-	for (j = 0; j < n_g && at < sizeof(uni); j++)
-		at += (size_t)snprintf(uni + at, sizeof(uni) - at, "%s%llu",
-				       j ? " " : "", (unsigned long long)g[j]);
-	report(c, SSPACES_INFO, (int)pi, (int)si, -1, 0, 0,
-	       "space %s: the copies of the dirty region table differ, as after a power cut during writes (F-MAP-004), not damage: marked groups %s",
-	       name, n_g ? uni : "none");
+	if (sspaces_drt_read(set, pi, si, t, &d, &err)) {
+		report(c, SSPACES_UNCHECKED, (int)pi, (int)si, -1, 0, 0,
+		       "space %s: dirty region table not read: %s", s->name,
+		       err.msg);
+		return;
+	}
+	for (i = 0; i < d.n_slots; i++) {
+		const struct sspaces_drt_slot *x = &d.slots[i];
+		size_t at = 0;
+
+		list[0] = 0;
+		for (k = 0; x->why == SSPACES_DRT_VALID && k < x->count &&
+		     at < sizeof(list) - 24; k++)
+			at += (size_t)snprintf(list + at, sizeof(list) - at,
+					       "%s%llu", k ? " " : "",
+					       (unsigned long long)x->entries[k]);
+		if (x->why == SSPACES_DRT_VALID && k < x->count)
+			snprintf(list + at, sizeof(list) - at, " ...");
+		/*
+		 * a slot on a missing member was not read: the read-write
+		 * setup refuses (FR-013), it runs no resync, and the slot is
+		 * not torn
+		 */
+		if (x->why == SSPACES_DRT_UNREAD)
+			report(c, SSPACES_WARNING, (int)pi, (int)si, x->member,
+			       0, 0,
+			       "space %s: table copy %u slot %c: not read, its member is missing; read-write is refused until it is back (FR-013)",
+			       s->name, x->copy, x->slot ? 'B' : 'A');
+		else if (x->why != SSPACES_DRT_VALID && ++torn)
+			report(c, SSPACES_WARNING, (int)pi, (int)si, x->member,
+			       0, 0,
+			       "space %s: table copy %u slot %c: %s; a read-write setup runs a full resync (FR-040a)",
+			       s->name, x->copy, x->slot ? 'B' : 'A',
+			       why_name[x->why]);
+		else
+			report(c, x->count ? SSPACES_WARNING : SSPACES_INFO,
+			       (int)pi, (int)si, x->member, 0, 0,
+			       "space %s: table copy %u slot %c: sequence %llu, count %u%s%s, Windows takes it: %s",
+			       s->name, x->copy, x->slot ? 'B' : 'A',
+			       (unsigned long long)x->seq, x->count,
+			       x->count ? ", groups " : "", list,
+			       x->picked < 0 ? "either (equal sequences)" :
+			       x->picked ? "yes" : "no");
+		if (x->n_unknown)
+			report(c, SSPACES_ERROR, (int)pi, (int)si, x->member,
+			       0, 0,
+			       "space %s: table copy %u slot %c: %u entries name no extent group: read-write is refused, read-only works",
+			       s->name, x->copy, x->slot ? 'B' : 'A',
+			       x->n_unknown);
+	}
+	if (d.n_union || torn)
+		report(c, SSPACES_WARNING, (int)pi, (int)si, -1, 0, 0,
+		       "space %s: %u marked groups%s: their copies may differ until a read-write setup on Linux (sspaces-setup or sspaces-export with --read-write) or Windows brings them in step; after a crash of a Linux writer, set the pool up read-write on Linux once before Windows uses it",
+		       s->name, d.n_union,
+		       torn ? " and torn or invalid slots" : "");
+	sspaces_drt_free(&d);
 }
 
-/* a mirror's dirty region table space (kind 6, or kind 3 of a mirror) */
-static bool is_table(const struct sspaces_pool *p, const struct sspaces_space *s)
+/* the read-write verdict of a virtual disk (FR-042, spec 005) */
+static void check_verdict(struct ctx *c, const struct sspaces_set *set,
+			  const struct sspaces_pool *p, unsigned int pi,
+			  unsigned int si)
 {
-	return s->parent >= 0 && (s->kind == 6 || s->kind == 3) &&
-	       p->spaces[s->parent].resiliency == SSPACES_MIRROR;
+	struct sspaces_rw_verdict v;
+
+	if (sspaces_rw_check(set, pi, si, &v) == -ENOMEM) {
+		sspaces_rw_verdict_free(&v);
+		return;
+	}
+	report(c, SSPACES_INFO, (int)pi, (int)si, -1, 0, 0,
+	       "space %s: read-write verdict: %s", p->spaces[si].name,
+	       v.granted ? "may be written" : v.msg);
+	sspaces_rw_verdict_free(&v);
 }
 
 static void check_space(struct ctx *c, const struct sspaces_set *set,
@@ -315,18 +378,16 @@ static void check_space(struct ctx *c, const struct sspaces_set *set,
 		       "an extent group has fewer copies than the space, more than twice as many, or one twice (G1)");
 		return;
 	}
-	if (is_table(p, s)) {
-		check_table(c, set, p, pi, si);
-		return;
-	}
-	/* a mirror's dirty regions: a warning; its copies are compared below */
+	/*
+	 * a mirror's table: every slot of every copy on its own (spec 005,
+	 * FR-042); the copies of the data are compared below, so the mirror
+	 * is opened without the 1.x table check
+	 */
+	if (s->kind == 2 && s->resiliency != SSPACES_PARITY)
+		check_verdict(c, set, p, pi, si);
 	if (s->resiliency == SSPACES_MIRROR && s->kind == 2) {
-		if (sspaces_space_open(set, pi, si, 0, &r, &err) ==
-		    -EOPNOTSUPP && strstr(err.msg, "dirty regions"))
-			report(c, SSPACES_WARNING, (int)pi, (int)si, -1, 0, 0,
-			       "%s", err.msg);
-		sspaces_space_close(r);
-		r = NULL;
+		check_table(c, set, p, pi, si);
+		flags = SSPACES_OPEN_INTERNAL;
 	}
 	if (sspaces_space_open(set, pi, si, flags | SSPACES_OPEN_CHECK, &r,
 			       &err)) {
@@ -339,7 +400,23 @@ static void check_space(struct ctx *c, const struct sspaces_set *set,
 		report(c, SSPACES_INFO, (int)pi, (int)si, -1, 0, 0,
 		       "space %s: where pieces are missing, the rows are rebuilt and cannot all be checked",
 		       s->name[0] ? s->name : "(internal)");
+	/* FR-088: per-copy readers to say which copy agrees with copy 0 */
+	n_copy_r = 0;
+	if (s->kind == 2 && s->resiliency == SSPACES_MIRROR) {
+		struct sspaces_open_opts oo = { SSPACES_OPEN_INTERNAL, 0 };
+		unsigned int k;
+
+		for (k = 0; k < s->copies && k < SSPACES_MAX_COPIES; k++) {
+			oo.copy = (int)k;
+			if (sspaces_space_open2(set, pi, si, &oo, &copy_r[k],
+						&err))
+				break;
+			n_copy_r++;
+		}
+	}
 	check_rows(c, r, s, pi, si, o ? o->sample : 1);
+	while (n_copy_r)
+		sspaces_space_close(copy_r[--n_copy_r]);
 	sspaces_space_close(r);
 }
 
@@ -414,7 +491,8 @@ int sspaces_check(const struct sspaces_set *set,
 			for (k = 0; k < p->n_spaces; k++) {
 				const struct sspaces_space *x = &p->spaces[k];
 
-				if (x->parent == (int)j &&
+				/* a table: reported per copy and slot */
+				if (x->parent == (int)j && !is_table(p, k) &&
 				    (x->kind == 3 || x->kind == 6 ||
 				     x->kind == 11))
 					check_space(&c, set, p, i, k, opts);

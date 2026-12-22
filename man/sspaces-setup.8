@@ -1,7 +1,7 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH SSPACES-SETUP 8 2026-12-21 "linux-storage-spaces 1.0.3" "System Administration"
+.TH SSPACES-SETUP 8 2026-12-04 "linux-storage-spaces 2.0.0-beta1" "System Administration"
 .SH NAME
-sspaces-setup \- set up a Storage Spaces virtual disk as a read-only device-mapper device
+sspaces-setup \- set up a Storage Spaces virtual disk as a device-mapper device
 .SH SYNOPSIS
 .B sspaces-setup
 .RB [ \-\-name
@@ -12,7 +12,20 @@ sspaces-setup \- set up a Storage Spaces virtual disk as a read-only device-mapp
 .IR N ]
 .IR DEVICE ...
 .br
+.B sspaces-setup \-\-read-write
+.RB [ \-\-compare-copies
+.RB [ \-\-source-copy
+.IR N ]]
+.RB [ \-\-copy-views ]
+.RB [ \-\-name
+.IR NAME ]
+.RB [ \-\-space
+.IR NAME | GUID ]
+.IR DEVICE ...
+.br
 .B sspaces-setup \-\-table
+.RB [ \-\-read-write
+.RB [ \-\-copy-views ]]
 .RB [ \-\-space
 .IR NAME | GUID ]
 .IR DEVICE ...
@@ -55,7 +68,12 @@ instead.
 .SH OPTIONS
 .TP
 .BI \-\-name " NAME"
-The device's name; default the virtual disk's name.
+The device's name; default the virtual disk's name. At most 127 bytes,
+and with
+.B \-\-copy-views
+at most 124 (room for
+.BR \-c N );
+no slash.
 .TP
 .BI \-\-space " NAME|GUID"
 The virtual disk to set up, by name or GUID; needed when the members hold
@@ -69,18 +87,114 @@ of a mirror alone, without comparing (default name
 to read each copy of a range where the copies differ; see
 .BR sspaces-export (8).
 .TP
+.B \-\-read-write
+Set up a writable device. Only simple spaces and mirror spaces with one
+column and two or three copies are written, and only when every
+condition of the read-write check holds; otherwise nothing is created,
+a message names the condition, and the exit status is 3 (the read-only
+setup still works). The members must be block devices that nothing else
+uses (attach images with
+.B losetup
+without
+.BR \-r ).
+See
+.BR "READ-WRITE MODE" .
+Not with
+.BR \-\-copy .
+.TP
+.B \-\-compare-copies
+With
+.B \-\-read-write
+only: compare every copy of every extent group of a mirror with copy 0
+before the device is created and write copy 0's bytes over the ranges
+that differ.
+.TP
+.BI \-\-source-copy " N"
+With
+.B \-\-compare-copies
+only: copy
+.I N
+is the source of the comparison and of this setup's resync (default 0).
+If the comparison is interrupted, repeat the setup with the same
+options: a plain read-write setup would resync every group from copy 0.
+.TP
+.B \-\-copy-views
+With
+.B \-\-read-write
+on a mirror only (else exit status 2): after the read-write device is
+live, create one read-only device per copy,
+.IB NAME -c0 ,
+.IB NAME -c1
+(and
+.IB NAME -c2 ),
+target
+.BR sspaces-copy ,
+and print their paths in copy order. Each gives the bytes of its copy at
+every place of the space, without comparing copies, never writes, and
+fails reads in an extent group whose write failed. The view names must
+be free: one in use is refused before anything is opened for writing.
+.B \-\-remove
+.I NAME
+removes the views first; once the read-write device is gone, a view left
+fails every read. If creating a view fails, the views made so far
+and the read-write device are removed. Whoever may read a view may read
+the whole pool.
+.TP
 .B \-\-table
-Print the device-mapper table instead of creating a device.
+Print the device-mapper table instead of creating a device. With
+.BR \-\-read-write ,
+the read-write (version 2) table of the pool as it stands: a dry view,
+nothing is opened for writing and no resync runs. It is printed only
+when the mirror's dirty region table is clean; with marks or a torn
+slot it is refused (exit status 3), as only a read-write setup may bring
+the copies in step first. The printed table is for inspection: a
+version 2 table must never be loaded by hand (for example with
+.BR dmsetup ),
+because the target takes it to describe a clean, resynced pool.
 .TP
 .BI \-\-remove " NAME"
 Remove the device
-.IR NAME .
+.IR NAME ,
+which must be an
+.B sspaces
+or
+.B sspaces-copy
+device. For a space, its views
+.IR NAME -c0
+to
+.IR NAME -c2
+go first, those that exist and are views. Removing a read-write device
+releases it clean (the dirty region table at count 0).
 .TP
 .BR \-h ", " \-\-help
 Show a short help text.
 .TP
 .B \-\-version
 Show the version of linux-storage-spaces.
+.SH READ-WRITE MODE
+The setup checks the space, opens its members read-write and
+exclusively, brings a mirror's copies in step (the groups its dirty
+region table marks, or every group when a table slot is torn or
+invalid, copied from copy 0) and clears the table. It then creates the
+device writable and, before it goes live, reads every database copy and
+every table slot again: if anything changed (another writer), the device
+is removed.
+.PP
+Windows or any other host must not use the pool while the device
+exists; this cannot be detected and is a precondition.
+.B dmsetup reload
+of a read-write device is not supported: remove the device and set it up
+again with this tool, which checks and resyncs the pool before every
+load. At suspend and removal the
+target flushes every member and writes a clean dirty region table.
+.PP
+After a crash of a Linux writer (power cut, kernel crash), set the pool
+up read-write on Linux once (this tool or
+.BR "sspaces-export \-\-read-write" )
+before Windows uses it: the marks left in the table name the groups
+whose copies may differ.
+.BR sspaces-check (8)
+reports them.
 .SH EXIT STATUS
 .B 0
 on success,
@@ -88,7 +202,10 @@ on success,
 when the pool or space cannot be set up (with a message; the kernel log
 has the target's reason when the table was refused),
 .B 2
-for wrong usage.
+for wrong usage,
+.B 3
+when read-write was refused for the space (the read-only setup still
+works).
 .SH EXAMPLES
 .EX
 modprobe dm-sspaces

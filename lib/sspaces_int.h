@@ -67,34 +67,50 @@ static inline u64 get_le64(const u8 *p)
  * @own: the copy of the path made by ss_dev_open() (@path points to it)
  * @fd: open file descriptor, or -1 for a buffer
  * @mem: the buffer, when @fd is -1
+ * @wmem: the same buffer when it may be written (ss_dev_mem_rw())
  * @size: size in bytes
+ * @rw: opened for writing (ss_dev_open_rw(), ss_dev_mem_rw())
  */
 struct ss_dev {
 	const char *path;
 	char *own;		/* the copy @path points to, if any */
 	int fd;
 	const u8 *mem;
+	u8 *wmem;
 	u64 size;
+	bool rw;
 };
+
+/* ss_dev_write() flags */
+#define SS_DEV_FUA	0x1U
+
+/* what the test hook of ss_dev_set_hook() sees */
+enum ss_dev_op { SS_DEV_OP_WRITE = 1, SS_DEV_OP_FLUSH = 2 };
+
+/**
+ * struct ss_dev_io - one write or flush, for the test hook (TR-002)
+ * @op: enum ss_dev_op
+ * @dev: the device
+ * @off: byte offset (writes)
+ * @buf: the bytes written (writes; valid during the call only)
+ * @len: their number (writes)
+ * @flags: SS_DEV_FUA for a FUA write
+ * @ret: the result: 0 or a negative errno
+ */
+struct ss_dev_io {
+	int op;
+	const struct ss_dev *dev;
+	u64 off;
+	const void *buf;
+	size_t len;
+	unsigned int flags;
+	int ret;
+};
+
+typedef void (*ss_dev_hook_fn)(void *ctx, const struct ss_dev_io *io);
 
 __printf(3, 4)
 int ss_fail(struct sspaces_err *err, int code, const char *fmt, ...);
-
-/*
- * one slot of a mirror's dirty region table (F-MAP-004), as one copy of
- * the table space holds it: @valid when its signature, count and CRC
- * hold; @groups the first entries (marked extent groups)
- */
-#define SS_DRT_SHOWN	8
-struct ss_drt_slot {
-	bool valid;
-	u32 count;
-	u64 groups[SS_DRT_SHOWN];
-};
-
-int ss_drt_read_copy(const struct sspaces_set *set, unsigned int pool,
-		     unsigned int table, int copy, struct ss_drt_slot slot[2],
-		     struct sspaces_err *err);
 
 int ss_dev_open(struct ss_dev *d, const char *path, struct sspaces_err *err);
 void ss_dev_mem(struct ss_dev *d, const char *name, const u8 *buf,
@@ -102,6 +118,15 @@ void ss_dev_mem(struct ss_dev *d, const char *name, const u8 *buf,
 int ss_dev_read(const struct ss_dev *d, u64 off, void *buf, size_t len,
 		struct sspaces_err *err);
 void ss_dev_close(struct ss_dev *d);
+int ss_dev_open_rw(struct ss_dev *d, const char *path,
+		   struct sspaces_err *err);
+void ss_dev_mem_rw(struct ss_dev *d, const char *name, u8 *buf, size_t len);
+int ss_dev_write(const struct ss_dev *d, u64 off, const void *buf,
+		 size_t len, unsigned int flags, struct sspaces_err *err);
+int ss_dev_flush(const struct ss_dev *d, struct sspaces_err *err);
+int ss_dev_read_direct(const struct ss_dev *d, u64 off, void *buf,
+		       size_t len, struct sspaces_err *err);
+void ss_dev_set_hook(ss_dev_hook_fn fn, void *ctx);
 
 /**
  * struct ss_part - where the Storage Spaces partition lies
@@ -138,7 +163,10 @@ bool ss_hdr_sig(const u8 *buf);
 
 /**
  * struct ss_db - one copy of the pool database (F-DB-001, F-DB-002)
- * @seq: commit sequence
+ * @seq: commit sequence (+0x38)
+ * @seq_next: the sequence of the commit under way (+0x40; equal to @seq
+ *	when none is, F-DB-009)
+ * @state: the store state (+0x30)
  * @time: commit time (FILETIME)
  * @n_records: number of records
  * @records: records in slot order; their bodies point into @data
@@ -149,6 +177,8 @@ bool ss_hdr_sig(const u8 *buf);
 struct ss_db {
 	bool hdr_ok;
 	u64 seq;
+	u64 seq_next;
+	u16 state;
 	u64 time;
 	unsigned int n_records;
 	struct sspaces_record *records;
@@ -157,13 +187,17 @@ struct ss_db {
 
 /**
  * struct ss_store - the checked store header (F-DB-001)
- * @seq: commit sequence
+ * @seq: commit sequence (+0x38)
+ * @seq_next: the sequence of the commit under way (+0x40)
+ * @state: the store state (+0x30)
  * @time: commit time (FILETIME)
  * @count: slot count: the database is slots 8 to @count - 1 (F-DB-002)
  * @capacity: capacity of the store in slots
  */
 struct ss_store {
 	u64 seq;
+	u64 seq_next;
+	u16 state;
 	u64 time;
 	u32 count;
 	u32 capacity;
@@ -227,6 +261,7 @@ enum {
 	SS_K_GROUP,
 	SS_K_STATE,
 	SS_K_DRIVE_FLAGS,
+	SS_K_LENGTH,
 	SS_K_MAX,	/* at most 64: ss_fields.set is a u64 */
 };
 
@@ -248,12 +283,62 @@ struct ss_field {
  * @id: the record ID
  * @set: bit k set when field k was decoded
  * @k: the fields, by SS_K_*
+ * @pairs: tier records: the first of the tail's (start, length) pairs,
+ *	16 bytes each, big-endian (F-DB-008, F-DB-011), pointing into the
+ *	record; NULL for other records
+ * @n_pairs: tier records: their number
  */
 struct ss_fields {
 	u64 id;
 	u64 set;
 	struct ss_field k[SS_K_MAX];
+	const u8 *pairs;
+	u32 n_pairs;
 };
+
+int ss_drt_parse(const u8 *buf, struct sspaces_drt_slot *s);
+
+struct ssc_space;
+const struct ssc_space *ss_reader_core(const struct sspaces_reader *r);
+int ss_table_v2(const struct sspaces_reader *r,
+		const struct sspaces_rw_verdict *v, const u8 id[SSPACES_ID_LEN],
+		char **out, struct sspaces_err *err);
+int ss_writer_open_devs(const struct sspaces_set *set, unsigned int pool,
+			unsigned int space, unsigned int flags,
+			struct ss_dev *devs, struct sspaces_writer **out,
+			struct sspaces_err *err);
+
+/* why ss_resync() ran */
+enum { SS_RESYNC_NONE = 0, SS_RESYNC_MARKS = 1, SS_RESYNC_FULL = 2 };
+
+/**
+ * struct ss_resync_report - what ss_resync() did (FR-040a: "the setup
+ *	reports that a full resync ran and why")
+ * @why: SS_RESYNC_* (marks: FR-040; full: a torn or invalid slot, FR-040a)
+ * @compared: the comparison of OQ-10 ran
+ * @groups: groups brought in step (both passes)
+ * @ranges: chunks of up to 1 MiB that differed and were written
+ * @bytes: their bytes
+ * @source: the source copy (FR-044)
+ * @ranges_copy: @ranges per copy written
+ * @bytes_copy: @bytes per copy written
+ */
+struct ss_resync_report {
+	int why;
+	int compared;
+	unsigned int groups;
+	unsigned int ranges;
+	u64 bytes;
+	u32 source;
+	unsigned int ranges_copy[SSPACES_MAX_COPIES];
+	u64 bytes_copy[SSPACES_MAX_COPIES];
+};
+
+int ss_resync(const struct sspaces_set *set, unsigned int pool,
+	      unsigned int space, const struct sspaces_rw_verdict *v,
+	      struct ss_dev *dev, bool compare, u32 source,
+	      void (*progress)(void *ctx, u64 done, u64 total), void *ctx,
+	      struct ss_resync_report *rep, struct sspaces_err *err);
 
 int ss_rec_decode(const struct sspaces_record *r, struct ss_fields *out,
 		  struct sspaces_err *err);
@@ -316,6 +401,7 @@ struct ss_stale_ext {
  * @e: group, column and copy of each, sorted
  */
 struct ss_stale {
+	u16 store_state;	/* state of the store read (+0x30, F-DB-012) */
 	bool used;
 	bool failed;	/* the column records could not be loaded (L3) */
 	u32 n;

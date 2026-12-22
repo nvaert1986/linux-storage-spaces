@@ -170,6 +170,8 @@ static int choose_copy(struct sspaces_pool *p, struct ss_dev *devs,
 		if (!dbs[i].hdr_ok)
 			continue;
 		m->db_seq = dbs[i].seq;
+		m->db_seq_next = dbs[i].seq_next;
+		m->db_state = dbs[i].state;
 		m->db_time = dbs[i].time;
 		if (!n_db++ || dbs[i].seq > newest)
 			newest = dbs[i].seq;
@@ -548,8 +550,9 @@ void ss_health_refresh(struct sspaces_set *set)
 
 const char *sspaces_text(const char *s)
 {
-	static char buf[TEXT_SLOTS][TEXT_BYTES];
-	static unsigned int slot;
+	/* per thread: the export's connection threads print too (P8) */
+	static _Thread_local char buf[TEXT_SLOTS][TEXT_BYTES];
+	static _Thread_local unsigned int slot;
 	const unsigned char *p;
 	char *o;
 	size_t n = 0;

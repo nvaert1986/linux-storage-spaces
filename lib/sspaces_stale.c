@@ -313,6 +313,7 @@ int ss_stale_load2(const struct sspaces_set *set,
 	if (st->n)
 		qsort(st->e, st->n, sizeof(*st->e), stale_cmp);
 	st->used = true;
+	st->store_state = dbs[best].state;
 	for (i = 0; old && i < k1->n_extents; i++)
 		if (dbs[i].hdr_ok && dbs[i].seq < newest)
 			old[p->drives[k1->extents[i].drive].member] = 1;

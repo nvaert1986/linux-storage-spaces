@@ -120,8 +120,56 @@ int main(void)
 		memcpy(pair + a.size, b.buf, b.size);
 		save("fuzz/corpus/fuzz_db/seed-pool", &two, 1, pair,
 		     sizeof(pair));
+		/* fuzz_rwcheck: the same pool (spec 005 T016) */
+		save("fuzz/corpus/fuzz_rwcheck/seed-pool", &two, 1, pair,
+		     sizeof(pair));
 		bi_free(&a);
 		bi_free(&b);
+	}
+	/*
+	 * fuzz_drt: two slots, as the T009 builder writes them: clean and
+	 * marked (sequence 0, the writer's form), marked with a sequence
+	 * and torn (spec 005 T016)
+	 */
+	{
+		static uint8_t s2[2 * 8192 + 1];
+		static const uint64_t e[3] = { 0, 4, 1500 };
+		struct img t = { s2, sizeof(s2), 0, 8 };
+
+		bi_drt_slot(&t, 0, NULL, 0, 0, NULL);
+		bi_drt_slot(&t, 8192, e, 2, 0, NULL);
+		save("fuzz/corpus/fuzz_drt/seed-clean-marks", NULL, 0, s2,
+		     2 * 8192);
+		bi_drt_slot(&t, 0, e, 3, 7, NULL);
+		bi_drt_slot(&t, 8192, e, 2, 0, "\0\0\0\0\0\0\0\0");
+		save("fuzz/corpus/fuzz_drt/seed-seq-torn", NULL, 0, s2,
+		     2 * 8192);
+	}
+	/* fuzz_table: version 2 tables (spec 005 T023), neutral names */
+#define T2_ID		"00112233445566778899aabbccddeeff"
+#define T2_MIRROR	"2 2 1 1 2 262144 268435456 536870912 0 512 " T2_ID " 2 a b 4"
+#define T2_M_EXT	"0 0 0 0 536870912 0 0 0 1 1 536870912 0 " \
+			"1 0 0 0 805306368 0 1 0 1 1 805306368 0"
+#define T2_M_DRT	"2 0 0 268427264 z z 1 0 268427264 z z"
+#define T2_SIMPLE	"2 1 2 0 1 262144 536870912 536870912 0 4096 " T2_ID " 2 a b 2"
+#define T2_S_EXT	"0 0 0 0 536870912 0 0 1 0 1 536870912 0"
+#define T2_O_EXT	"0 0 0 0 536870912 0 0 1 0 0 536870912 0"
+	{
+		static const char m2[] = T2_MIRROR " " T2_M_EXT " " T2_M_DRT;
+		static const char s2[] = T2_SIMPLE " " T2_S_EXT " 0";
+		static const char o2[] = T2_SIMPLE " " T2_O_EXT " 0";
+		static const char c2[] = "1 " T2_ID " 1";
+
+		save("fuzz/corpus/fuzz_table/seed-v2-mirror", NULL, 0,
+		     (const uint8_t *)m2, sizeof(m2) - 1);
+		save("fuzz/corpus/fuzz_table/seed-v2-simple", NULL, 0,
+		     (const uint8_t *)s2, sizeof(s2) - 1);
+		/* refused: both columns' extents at one place (review m4) */
+		save("fuzz/corpus/fuzz_table/seed-v2-overlap", NULL, 0,
+		     (const uint8_t *)o2, sizeof(o2) - 1);
+		/* a per-copy view's table (FR-080) */
+		save("fuzz/corpus/fuzz_table/seed-copy", NULL, 0,
+		     (const uint8_t *)c2, sizeof(c2) - 1);
 	}
 	/* fuzz_overlay: a cache (byte 0 even) and a journal (byte 0 odd) */
 	{

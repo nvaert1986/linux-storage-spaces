@@ -16,7 +16,7 @@
 #include <stdint.h>
 
 /* the release (the Makefile, the tools' --version and the packages read it) */
-#define SSPACES_VERSION		"1.0.3"
+#define SSPACES_VERSION		"2.0.0-beta1"
 
 #define SSPACES_GUID_LEN	16
 #define SSPACES_GUID_STRLEN	39	/* "{8-4-4-4-12}" and the NUL */
@@ -67,7 +67,12 @@ struct sspaces_record {
  * @hdr_version: drive header version
  * @hdr_flags: drive header flags (bit 0: holds a database copy)
  * @has_db: it holds a database copy (F-DISK-003)
- * @db_seq: commit sequence of its copy (F-DB-001), when @has_db
+ * @db_seq: commit sequence of its copy (store header +0x38, F-DB-001),
+ *	when @has_db
+ * @db_seq_next: the sequence of the commit under way in its copy (store
+ *	header +0x40, equal to @db_seq when none is, F-DB-009), when @has_db
+ * @db_state: the store state of its copy (store header +0x30: 1
+ *	committed, 2 a commit under way; others are refused), when @has_db
  * @db_time: commit time of its copy (FILETIME), when @has_db
  * @db_old: its copy is older than the one chosen (F-DB-009): it was away
  *	while the pool changed
@@ -90,6 +95,8 @@ struct sspaces_member {
 	uint16_t hdr_flags;
 	int has_db;
 	uint64_t db_seq;
+	uint64_t db_seq_next;
+	uint16_t db_state;
 	uint64_t db_time;
 	int db_old;
 	struct sspaces_err db_err;
@@ -137,6 +144,9 @@ struct sspaces_drive {
  * @copy: copy number (not renumbered after a repair, F-MAP-012)
  * @drive: index of its drive in the pool's @drives
  * @dunit: drive unit: the extent is at data area + @dunit x 256 MiB
+ * @units: its length in 256 MiB drive units as its record states it
+ *	(F-DB-007 field 2; H for the meaning, it matched the extent size on
+ *	every record seen); not used for reading
  */
 struct sspaces_extent {
 	uint64_t vunit;
@@ -144,6 +154,7 @@ struct sspaces_extent {
 	uint32_t copy;
 	unsigned int drive;
 	uint64_t dunit;
+	uint64_t units;
 };
 
 enum sspaces_resiliency {
@@ -206,6 +217,34 @@ struct sspaces_space {
 };
 
 /**
+ * struct sspaces_tier_pair - one range of a tier record's tail (F-DB-008)
+ * @start: start in the virtual disk, in bytes
+ * @len: length in bytes
+ */
+struct sspaces_tier_pair {
+	uint64_t start;
+	uint64_t len;
+};
+
+/**
+ * struct sspaces_tier - a tier record (F-DB-008, F-DB-011)
+ * @id: record ID
+ * @version: record version (4 or 5)
+ * @parent_id: the parent field: the record ID of the space it serves
+ * @parent: index in the pool's @spaces of that space
+ * @n_pairs: number of pairs in its tail
+ * @pairs: the pairs, in record order
+ */
+struct sspaces_tier {
+	uint64_t id;
+	uint8_t version;
+	uint64_t parent_id;
+	int parent;
+	unsigned int n_pairs;
+	struct sspaces_tier_pair *pairs;
+};
+
+/**
  * struct sspaces_pool - the members of one pool and its database
  * @guid: the pool GUID
  * @n_members: number of devices found for this pool
@@ -224,6 +263,8 @@ struct sspaces_space {
  * @drives: the drive records, in record order
  * @n_spaces: number of space records
  * @spaces: the space records, in record order
+ * @n_tiers: number of tier records
+ * @tiers: the tier records, in record order
  * @health: as Windows reports the pool (F-DB-005): Warning when a member
  *	that holds a database copy is missing or stale, else Healthy
  * @error: @error.code is 0, or why the pool is refused (then @records,
@@ -247,6 +288,8 @@ struct sspaces_pool {
 	struct sspaces_drive *drives;
 	unsigned int n_spaces;
 	struct sspaces_space *spaces;
+	unsigned int n_tiers;
+	struct sspaces_tier *tiers;
 	int health;
 	struct sspaces_err error;
 };
@@ -287,6 +330,148 @@ struct sspaces_set *sspaces_scan_mem(const uint8_t *const *bufs,
 				     const size_t *lens, unsigned int n,
 				     struct sspaces_err *err);
 void sspaces_free(struct sspaces_set *set);
+/* why a table slot is not valid (FR-016) */
+enum sspaces_drt_why {
+	SSPACES_DRT_VALID = 0,
+	SSPACES_DRT_NO_SIG = 1,		/* no "SPACEDRT": torn or not a table */
+	SSPACES_DRT_COUNT = 2,		/* count above 1021 */
+	SSPACES_DRT_CRC = 3,		/* CRC-32 wrong */
+	SSPACES_DRT_UNREAD = 4,		/* member missing, or outside it */
+};
+
+/**
+ * struct sspaces_drt_slot - one slot of one copy of a mirror's dirty
+ *	region table (FR-016, F-MAP-004, F-MAP-015)
+ * @copy: copy number of the table space's extent
+ * @slot: 0 for slot A (the extent's start), 1 for slot B (the space's
+ *	size minus 8 KiB)
+ * @member: index in the pool's @members, or -1 when missing
+ * @off: byte offset of the slot on that member's device
+ * @why: enum sspaces_drt_why
+ * @seq: sequence (valid slots)
+ * @count: entry count (valid slots, and slots with a count above 1021)
+ * @entries: the entries (valid slots)
+ * @n_unknown: entries that name no extent group of the mirror
+ * @picked: 1 when Windows would take this slot of its copy (the valid one
+ *	with the higher sequence, D), 0 when not, -1 for two valid slots with
+ *	equal sequences (which one Windows takes is H)
+ * @kept: the 8168 bytes after the header as read (FR-035), or NULL when
+ *	the slot was not read
+ * @sig: its first 8 bytes as read (zero when not read)
+ */
+struct sspaces_drt_slot {
+	unsigned int copy;
+	unsigned int slot;
+	int member;
+	uint64_t off;
+	int why;
+	uint64_t seq;
+	uint32_t count;
+	uint64_t *entries;
+	unsigned int n_unknown;
+	int picked;
+	uint8_t *kept;
+	uint8_t sig[8];
+};
+
+/**
+ * struct sspaces_drt - every slot of a mirror's table, as read
+ * @n_slots: two per copy of the table space
+ * @slots: copy by copy, slot A then slot B
+ * @n_invalid: slots not valid (torn, invalid or unread: FR-040a)
+ * @n_unknown: entries of valid slots that name no group (FR-016 refuses)
+ * @n_union: groups in @uni
+ * @uni: the union of the entries of every valid slot of every copy that
+ *	name a group, sorted, each once (FR-040)
+ */
+struct sspaces_drt {
+	unsigned int n_slots;
+	struct sspaces_drt_slot *slots;
+	unsigned int n_invalid;
+	unsigned int n_unknown;
+	unsigned int n_union;
+	uint64_t *uni;
+};
+
+int sspaces_drt_read(const struct sspaces_set *set, unsigned int pool,
+		     unsigned int mirror, unsigned int table,
+		     struct sspaces_drt *out, struct sspaces_err *err);
+void sspaces_drt_free(struct sspaces_drt *d);
+/* the table found by sspaces_rw_check() (FR-040, FR-040a) */
+enum sspaces_table_state {
+	SSPACES_TABLE_NONE = 0,		/* a simple space: no table */
+	SSPACES_TABLE_CLEAN = 1,	/* count 0 in every slot of every copy */
+	SSPACES_TABLE_MARKS = 2,	/* every slot valid, marks: FR-040 */
+	SSPACES_TABLE_TORN = 3,		/* a slot torn or invalid: FR-040a */
+};
+
+/**
+ * struct sspaces_rw_verdict - the read-write decision for one space
+ * @granted: 1 when the space may be written
+ * @req: the requirement that refused (FR-0xx), when not granted
+ * @fact: the fact or principle it rests on, when not granted
+ * @msg: "read-write refused: <reason> (<requirement>, <fact>)", or the
+ *	grant
+ * @table: a mirror's table space (index in the pool's @spaces), or -1
+ * @table_state: enum sspaces_table_state, when granted
+ * @drt: the table's slots as read (mirrors)
+ */
+struct sspaces_rw_verdict {
+	int granted;
+	const char *req;
+	const char *fact;
+	char msg[320];
+	int table;
+	int table_state;
+	struct sspaces_drt drt;
+};
+
+int sspaces_rw_check(const struct sspaces_set *set, unsigned int pool,
+		     unsigned int space, struct sspaces_rw_verdict *v);
+void sspaces_rw_verdict_free(struct sspaces_rw_verdict *v);
+/* the userspace writer (spec 005) */
+struct sspaces_writer;
+
+#define SSPACES_WRITE_COMPARE	0x1	/* sspaces_writer_open(): OQ-10 */
+#define SSPACES_MAX_COPIES	3
+/*
+ * sspaces_writer_open(): the source copy of the comparison and of that
+ * setup's resync (FR-044, --source-copy N), only with SSPACES_WRITE_COMPARE
+ */
+#define SSPACES_WRITE_SOURCE(n)	((((unsigned int)(n)) + 1) << 8)
+#define SSPACES_WRITE_FUA	0x1	/* sspaces_write(): FUA */
+
+int sspaces_writer_open(const struct sspaces_set *set, unsigned int pool,
+			unsigned int space, unsigned int flags,
+			struct sspaces_writer **out, struct sspaces_err *err);
+int sspaces_write(struct sspaces_writer *w, uint64_t off, const void *buf,
+		  size_t len, unsigned int flags, struct sspaces_err *err);
+int sspaces_writer_read(struct sspaces_writer *w, uint64_t off, void *buf,
+			size_t len, struct sspaces_err *err);
+int sspaces_writer_read_copy(struct sspaces_writer *w, unsigned int copy,
+			     uint64_t off, void *buf, size_t len,
+			     struct sspaces_err *err);
+unsigned int sspaces_writer_copies(const struct sspaces_writer *w);
+int sspaces_writer_report(const struct sspaces_writer *w, char *buf,
+			  size_t len);
+int sspaces_flush(struct sspaces_writer *w, struct sspaces_err *err);
+int sspaces_writer_idle(struct sspaces_writer *w, struct sspaces_err *err);
+int sspaces_writer_close(struct sspaces_writer *w, struct sspaces_err *err);
+uint64_t sspaces_writer_size(const struct sspaces_writer *w);
+#define SSPACES_ID_LEN	16	/* the instance id of a version 2 table */
+
+int sspaces_writer_table(const struct sspaces_writer *w,
+			 const uint8_t id[SSPACES_ID_LEN], char **out,
+			 struct sspaces_err *err);
+int sspaces_rw_table(const struct sspaces_set *set, unsigned int pool,
+		     unsigned int space, const uint8_t id[SSPACES_ID_LEN],
+		     char **out, struct sspaces_err *err);
+unsigned int sspaces_writer_block(const struct sspaces_writer *w);
+const struct sspaces_rw_verdict *
+sspaces_writer_verdict(const struct sspaces_writer *w);
+unsigned int sspaces_space_children(const struct sspaces_pool *p,
+				    unsigned int space, unsigned int *out,
+				    unsigned int max);
 
 /* reading a space (spec 002) */
 struct sspaces_reader;

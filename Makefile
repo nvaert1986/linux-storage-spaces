@@ -19,6 +19,11 @@
 #   make itest-kernel  dm-sspaces in QEMU VMs (KERNEL_BUILD: a folder made
 #                 by tests/kernel/build-kernel.sh), every lab pool against
 #                 the library's read; takes the VM lock shared
+#   make itest-kernel-write  the 2.0 write cases in the VMs (spec 005:
+#                 writes, a failing member, views, refusals, a duplicate
+#                 id; KWRITE_POOLS, POOL[@SPACE][:KIND])
+#   make itest-kernel-replay  a crash replayed at every write (dm-log-writes)
+#   make itest-write  sspaces-export --read-write on copies of the lab pools
 #   make kmod     the kernel target dm-sspaces.ko (KDIR=..., default the
 #                 running kernel's build tree; never loaded on the host)
 #   make quality  checkpatch --strict on every source file (the kernel
@@ -58,6 +63,7 @@ KDIR ?= /lib/modules/$(shell uname -r)/build
 
 .PHONY: itest-kernel
 .PHONY: all lib tools test fuzz kmod itest itest-read itest-nbd itest-check itest-table \
+	itest-write itest-kernel-write itest-kernel-replay \
 	quality install clean
 all: lib tools test
 
@@ -120,6 +126,26 @@ KERNEL_BUILD ?= /mnt/vm/linux-storage-spaces/kernels/build/6.18.64-module
 itest-kernel: $(B)/readspace
 	LAB_CACHE_DIR=$(LAB_CACHE_DIR) tests/lab/itest-kernel.sh $(B) \
 		$(KERNEL_BUILD)
+
+# spec 005 (T033, T034, T053): the write cases of the release gate; a
+# pool without a kind runs write and fail
+KWRITE_POOLS ?= pool002 pool003 pool016 pool019 pool032@space2 \
+	pool001:simple pool001:swrite pool006:swrite pool015:swrite \
+	pool018:swrite pool028:swrite pool001:ro pool004:ro \
+	pool004:rwrefuse pool012:rwrefuse pool025:rwrefuse \
+	pool032@space1:rwrefuse pool002:dupid
+
+itest-kernel-write: tools $(B)/readspace
+	LAB_CACHE_DIR=$(LAB_CACHE_DIR) tests/lab/itest-kernel.sh $(B) \
+		$(KERNEL_BUILD) write $(KWRITE_POOLS)
+
+itest-kernel-replay: tools
+	LAB_CACHE_DIR=$(LAB_CACHE_DIR) tests/lab/itest-kernel.sh $(B) \
+		$(KERNEL_BUILD) replay
+
+# spec 005 T019: sspaces-export --read-write on copies of the lab pools
+itest-write: tools $(B)/readspace
+	LAB_CACHE_DIR=$(LAB_CACHE_DIR) tests/lab/itest-write.sh $(B)
 
 itest-table: $(B)/readspace
 	LAB_CACHE_DIR=$(LAB_CACHE_DIR) tests/lab/itest-table.sh $(B)

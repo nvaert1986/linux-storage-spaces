@@ -22,6 +22,7 @@ out as below.
 | `itest-read.sh` | `make itest-read` | every space read in full through the library, every file equal to the manifest (through linux-refs' `refs-cat`) |
 | `itest-check.sh` + `damage.py` | `make itest-check` | `sspaces-check` exit codes, and one changed byte reported at exactly its row |
 | `itest-nbd.sh` | `make itest-nbd` | `sspaces-export`: `qemu-img` copies equal the direct read, writes refused |
+| `itest-write.sh` + `nbd-write.py` | `make itest-write` | `sspaces-export --read-write` on sparse copies: granted spaces written over nbd, table clean after the release, the library reads every acknowledged write; refused spaces exit 3 with the members unchanged |
 | `itest-table.sh` | `make itest-table` | the device-mapper table round trip through the shared read engine |
 | `itest-kernel.sh` | `make itest-kernel` | `dm-sspaces` in QEMU test VMs (kernels from `tests/kernel/build-kernel.sh`) |
 | `readspace.c` | | reads a space through the library (or a table) into a sparse image |

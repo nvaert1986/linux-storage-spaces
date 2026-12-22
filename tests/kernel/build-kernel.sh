@@ -29,13 +29,15 @@ mkdir -p "$base/tree" "$out"
 if [ ! -d "$tree" ]; then
 	tar -C "$base/tree" -xf "$src/linux-$ver.tar.xz"
 fi
-frags=("$here/config/base.config" "$here/config/dm.config")
+frags=("$here/config/base.config" "$here/config/dm.config"
+	"$here/config/write.config")
 [ "$variant" = kasan ] && frags+=("$here/config/kasan.config")
 nice -n 19 ionice -c3 make -s -C "$tree" O="$out" tinyconfig >/dev/null
 "$tree/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" \
 	"${frags[@]}" >/dev/null
 nice -n 19 ionice -c3 make -s -C "$tree" O="$out" olddefconfig >/dev/null
-for opt in CONFIG_BLK_DEV_DM CONFIG_MODULES CONFIG_VIRTIO_BLK; do
+for opt in CONFIG_BLK_DEV_DM CONFIG_MODULES CONFIG_VIRTIO_BLK \
+	CONFIG_DM_LOG_WRITES CONFIG_PROVE_LOCKING; do
 	grep -q "^$opt=y" "$out/.config" ||
 		{ echo "build-kernel: $opt is not set" >&2; exit 1; }
 done

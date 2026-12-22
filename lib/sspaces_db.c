@@ -233,6 +233,8 @@ int ss_db_read(const struct ss_dev *d, const struct ss_part *part,
 	if (ret)
 		return ss_fail(err, ret, "%s: %s", d->path, e.msg);
 	db->seq = st.seq;
+	db->seq_next = st.seq_next;
+	db->state = st.state;
 	db->time = st.time;
 	db->hdr_ok = true;
 	ret = read_slots(d, part, st.count, &f, &n, err);
@@ -250,11 +252,14 @@ int ss_db_read(const struct ss_dev *d, const struct ss_part *part,
 	}
 	if (ret) {
 		bool hdr_ok = db->hdr_ok;
-		u64 seq = db->seq, time = db->time;
+		u64 seq = db->seq, seq_next = db->seq_next, time = db->time;
+		u16 state = db->state;
 
 		ss_db_free(db);
 		db->hdr_ok = hdr_ok;
 		db->seq = seq;
+		db->seq_next = seq_next;
+		db->state = state;
 		db->time = time;
 	}
 	return ret;

@@ -95,7 +95,7 @@ static const struct named space17_n[] = {
 };
 
 static const struct named extent_n[] = {
-	N(3, OWNER), N(4, VUNIT), N(5, COLUMN), N(6, COPY), N(8, DRIVE),
+	N(2, LENGTH), N(3, OWNER), N(4, VUNIT), N(5, COLUMN), N(6, COPY), N(8, DRIVE),
 	N(9, DUNIT), END,
 };
 
@@ -255,7 +255,7 @@ static int skip_items(struct cur *c, u64 count, const char *enc)
 }
 
 static int get_tail(struct cur *c, const struct table *t,
-		    const struct ss_fields *out)
+		    struct ss_fields *out)
 {
 	int ret;
 
@@ -270,7 +270,13 @@ static int get_tail(struct cur *c, const struct table *t,
 		ret = skip_items(c, out->k[SS_K_GUID_COUNT].v, "G");
 		if (ret)
 			return ret;
-		return skip_items(c, out->k[SS_K_PAIR_COUNT].v, "88");
+		/* the pairs (start, length) in bytes (F-DB-008) */
+		out->pairs = c->p;
+		ret = skip_items(c, out->k[SS_K_PAIR_COUNT].v, "88");
+		if (ret)
+			return ret;
+		out->n_pairs = (u32)out->k[SS_K_PAIR_COUNT].v;
+		return 0;
 	}
 	return 0;
 }

@@ -404,6 +404,46 @@ static void test_text(void)
 	CHECK(!strcmp(sspaces_text("\xc2\xa0ok"), "\xc2\xa0ok"));
 }
 
+/* spec 005 T001: per copy the store state and both sequences (FR-012) */
+static void test_store_state(void)
+{
+	struct img im[2];
+	struct sspaces_set *s;
+	const struct sspaces_member *m;
+
+	member(&im[0], pool_a, 0, 6, 1);
+	member(&im[1], pool_a, 1, 6, 1);
+	/* a commit under way on member 1: state 2, +0x40 one above */
+	bi_store_state(&im[1], 2, 6, 7);
+	s = scan(im, 2);
+	CHECK(s && s->n_pools == 1 && !s->pools[0].error.code);
+	if (s && s->n_pools == 1) {
+		m = s->pools[0].members;
+		CHECK(m[0].db_state == 1 && m[0].db_seq == 6 &&
+		      m[0].db_seq_next == 6);
+		CHECK(m[1].db_state == 2 && m[1].db_seq == 6 &&
+		      m[1].db_seq_next == 7);
+		/* nothing new refused for reading */
+		CHECK(s->pools[0].seq == 6 && !m[1].db_old);
+	}
+	sspaces_free(s);
+	/* state 1 with sequences that differ stays refused for that copy */
+	bi_store_state(&im[1], 1, 6, 7);
+	s = scan(im, 2);
+	CHECK(s && s->n_pools == 1 && !s->pools[0].error.code);
+	if (s && s->n_pools == 1)
+		CHECK(s->pools[0].members[1].db_err.code == -EINVAL);
+	sspaces_free(s);
+	/* state 3 is refused as before */
+	bi_store_state(&im[1], 3, 6, 7);
+	s = scan(im, 2);
+	CHECK(s && s->n_pools == 1 &&
+	      s->pools[0].error.code == -EOPNOTSUPP);
+	sspaces_free(s);
+	bi_free(&im[0]);
+	bi_free(&im[1]);
+}
+
 int main(void)
 {
 	int i;
@@ -420,5 +460,6 @@ int main(void)
 	RUN(test_gpt);
 	RUN(test_refusals);
 	RUN(test_copies);
+	RUN(test_store_state);
 	TEST_DONE("scan_test");
 }

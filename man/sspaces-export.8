@@ -1,7 +1,7 @@
 .\" SPDX-License-Identifier: GPL-2.0-only
-.TH SSPACES-EXPORT 8 2026-12-21 "linux-storage-spaces 1.0.3" "System Administration"
+.TH SSPACES-EXPORT 8 2026-12-04 "linux-storage-spaces 2.0.0-beta1" "System Administration"
 .SH NAME
-sspaces-export \- export a Storage Spaces virtual disk read-only over nbd
+sspaces-export \- export a Storage Spaces virtual disk over nbd
 .SH SYNOPSIS
 .B sspaces-export
 .RB ( \-\-socket
@@ -14,7 +14,13 @@ sspaces-export \- export a Storage Spaces virtual disk read-only over nbd
 .RB [ \-\-space
 .IR NAME | GUID ]
 .RB [ \-\-copy
-.IR N ]
+.I N
+|
+.B \-\-read-write
+.RB [ \-\-compare-copies
+.RB [ \-\-source-copy
+.IR N ]]
+.RB [ \-\-copy-views ]]
 .RB [ \-\-once ]
 .IR DEVICE ...
 .SH DESCRIPTION
@@ -26,9 +32,12 @@ Block Device protocol, so that any Linux reader can use it: the kernel's
 driver through
 .BR nbd-client (8),
 .BR qemu-img (1),
-or a file system tool that reads nbd. Every member is opened read-only;
-nothing is ever written to them, and a client's write requests are
-refused.
+or a file system tool that reads nbd. By default every member is opened
+read-only; nothing is ever written to them, and a client's write
+requests are refused. With
+.B \-\-read-write
+a simple or mirror space may be written (see
+.BR "READ-WRITE MODE" ).
 .PP
 Simple, two- and three-way mirror, single and dual parity spaces are
 read, also thin ones, from pools made by Windows Server 2016 to 2025 and
@@ -71,6 +80,57 @@ names those ranges, and each copy can then be served on its own so that
 the file system's own checks (for example ReFS checksums) show which copy
 is right. Nothing picks a copy automatically. Mirror spaces only.
 .TP
+.B \-\-read-write
+Serve the virtual disk writable. Only simple spaces and mirror spaces
+with one column and two or three copies are written, and only when every
+condition of the read-write check holds (pool version, layout, members,
+database copies, the mirror's dirty region table); otherwise the export
+stops with a message naming the condition and exit status 3, and the
+same disk can still be exported read-only. Not with
+.BR \-\-copy .
+.TP
+.B \-\-compare-copies
+With
+.B \-\-read-write
+only: before serving, compare every copy of every extent group of a
+mirror with copy 0 and write copy 0's bytes over the ranges that differ
+(every group is marked in the dirty region table first, so an
+interruption is safe).
+.TP
+.BI \-\-source-copy " N"
+With
+.B \-\-compare-copies
+only: copy
+.I N
+(below the space's copies; default 0) is the source of the comparison
+and of this setup's resync of marked groups or of every group. The
+export reports the source and the ranges and bytes repaired per copy.
+If the comparison is interrupted (a crash), repeat it with the same
+.B \-\-compare-copies \-\-source-copy
+.IR N :
+a plain read-write start would resync every group from copy 0.
+.TP
+.B \-\-copy-views
+With
+.B \-\-read-write
+on a mirror only (else exit status 2): also serve one read-only view
+per copy, under the export names
+.BR copy0 ", " copy1
+(and
+.BR copy2 ),
+listed with the space's own name. A view has the space's size and block
+size and gives, for any range, the bytes of that one copy, without
+comparing copies; it is flagged read-only, offers no flush, and fails
+write, trim and write-zeroes requests. It reads past the page cache and
+only between whole requests of the read-write export, so it never sees a
+write in flight; a range in an extent group whose write failed reads as
+an I/O error. Views never repair: nothing read from a view is written
+back. One connection per name; a second one is refused. With
+.BR \-\-once ,
+the export ends when the read-write client disconnects, closing the view
+connections. A space named like a view is refused. Whoever may read a
+view may read the whole pool.
+.TP
 .B \-\-once
 Exit after the first client that completed the handshake has
 disconnected; a connection that only lists the exports, aborts or names
@@ -97,6 +157,30 @@ on another address, any host that reaches it; use the socket where
 possible.
 One client is served at a time; a client must finish the NBD handshake
 within 10 seconds, or it is disconnected.
+.SH READ-WRITE MODE
+The members are opened read-write and exclusively: a block device that
+is mounted or used by another mapping, or an image file another writer
+holds, is refused. Windows or any other host must not use the pool while
+it is exported read-write; this cannot be detected and is a
+precondition.
+.PP
+Before the first write the copies of a mirror are brought in step:
+groups the dirty region table marks are copied from copy 0 over the
+other copies, and every group when a table slot is torn or invalid;
+then the table is cleared. A write is answered only when every copy
+holds it; FUA and flush requests reach every member. Trim and write
+zeroes are not offered. A write into an extent group a thin space has
+not allocated fails with "no space". After a few seconds without a
+request, at every disconnect and at exit, the export flushes every
+member and clears the marks it set.
+.PP
+After a crash of a Linux writer (power cut, kill), set the pool up
+read-write on Linux once (with this export or
+.BR "sspaces-setup \-\-read-write" )
+before Windows uses it: the marks left in the table name the groups whose
+copies may differ.
+.BR sspaces-check (8)
+reports them.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -108,6 +192,10 @@ the pool or space could not be read or the socket not opened.
 .TP
 .B 2
 wrong usage.
+.TP
+.B 3
+read-write was refused for this space (the read-only export still
+works).
 .SH EXAMPLES
 Copy a virtual disk to an image file:
 .PP
