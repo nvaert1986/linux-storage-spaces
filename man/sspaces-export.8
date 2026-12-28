@@ -69,7 +69,25 @@ copies of a mirror differ, a normal read fails with an I/O error;
 .BR sspaces-check (8)
 names those ranges, and each copy can then be served on its own so that
 the file system's own checks (for example ReFS checksums) show which copy
-is right. Nothing picks a copy automatically. Mirror spaces only.
+is right. The reader never chooses between conflicting readable copies.
+Mirror spaces only.
+.IP
+The number is an extent's copy number.
+After a repair the numbers can have gaps and vary by group or column.
+For example, one group of a two-way mirror may have copies 0 and 2
+and another copies 1 and 2.
+In this case
+.B \-\-copy 1
+opens successfully but reads of the first group fail with an I/O error,
+even if both drives are healthy.
+.IP
+Use the default view first.
+For each piece it skips failed member reads and compares the readable
+copies that are in step.
+If none can be read, or the readable copies disagree, that piece fails.
+A per-copy view can open a mirror even when its dirty region table
+reports changes still to be synchronized.
+Verify recovered data independently before relying on it.
 .TP
 .B \-\-once
 Exit after the first client that completed the handshake has
@@ -84,6 +102,11 @@ Show the version of linux-storage-spaces.
 .PP
 One client is served at a time. The export's name is the virtual disk's
 name; an empty name is accepted too.
+.PP
+Each failed read is reported on standard error.
+When comparing per-copy exports, redirect each exporter's standard
+error to its own private log at startup.
+Repeated requests for an unreadable range can produce many messages.
 .SH SECURITY
 The export has no authentication: whoever can connect can read the
 whole virtual disk.

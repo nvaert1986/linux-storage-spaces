@@ -632,6 +632,48 @@ static void test_mirror(void)
 	sspaces_free(s);
 }
 
+/*
+ * F-MAP-012: two groups on the same two drives, with copy numbers
+ * {0, 2} and {1, 2}. Selecting a copy can leave a gap even when both
+ * drives are present and both groups have two readable extents.
+ */
+static void test_mirror_copy_gaps(void)
+{
+	struct layout L = {
+		.sp = { .id = 100, .guid = sg[0], .name = "space1", .kind = 2,
+			.size = 2 * UNIT, .col_extent = UNIT, .resiliency = 2,
+			.redundancy = 1, .copies = 2, .columns = 1,
+			.il_log2 = 18 },
+		.n_drives = 2, .n_ext = 4,
+		.e = { { 0, 0, 0, 0, 1 }, { 0, 0, 2, 1, 1 },
+		       { 1, 0, 1, 0, 3 }, { 1, 0, 2, 1, 3 } },
+	};
+	struct sspaces_open_opts opts = { 0, 0 };
+	struct sspaces_reader *r;
+	struct sspaces_err err;
+	struct sspaces_set *s;
+	int both[] = { 0, 1 };
+
+	write_member(&L, 0, 5);
+	write_member(&L, 1, 5);
+	s = scan(2, both);
+	CHECK(!open_user(s, &r, &err));
+	if (r)
+		CHECK(!read_ref(r, UNIT - 16, 32));
+	sspaces_space_close(r);
+
+	for (opts.copy = 0; opts.copy <= 2; opts.copy++) {
+		r = NULL;
+		CHECK(!sspaces_space_open2(s, 0, 0, &opts, &r, &err));
+		if (!r)
+			continue;
+		CHECK(read_ref(r, 0, 32) == (opts.copy == 1 ? -EIO : 0));
+		CHECK(read_ref(r, UNIT, 32) == (opts.copy == 0 ? -EIO : 0));
+		sspaces_space_close(r);
+	}
+	sspaces_free(s);
+}
+
 static void test_thin(void)
 {
 	struct layout L = simple2();
@@ -1316,6 +1358,7 @@ int main(void)
 	RUN(test_validate_copies);
 	RUN(test_mirror);
 	RUN(test_mirror_midrepair);
+	RUN(test_mirror_copy_gaps);
 	RUN(test_thin);
 	RUN(test_single_parity);
 	RUN(test_cache_no_checkpoint);
